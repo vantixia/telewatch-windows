@@ -58,21 +58,52 @@ if (-not $WhatIfPreference) {
   Write-Host "Bot OK: @$($me.username)"
 
   if (-not $ChatId) {
-    for ($try = 0; $try -lt 3 -and -not $ChatId; $try++) {
-      $upd = (Invoke-RestMethod "https://api.telegram.org/bot$Token/getUpdates").result |
-        Where-Object { $_.message.chat.type -eq 'private' } | Select-Object -Last 1
-      if ($upd) { $ChatId = [string]$upd.message.chat.id; break }
-      Read-Host "Open Telegram, press Start / send any message to @$($me.username), then press Enter" | Out-Null
+    # Anyone can message a public bot, so never trust "the latest chat". Pair with a one-time code instead.
+    $rng = [Security.Cryptography.RandomNumberGenerator]::Create(); $bytes = New-Object byte[] 4; $rng.GetBytes($bytes)
+    $code = ([BitConverter]::ToUInt32($bytes, 0) % 1000000).ToString('000000')
+    Write-Host ''
+    Write-Host "Pairing: in Telegram, send this code to @$($me.username):  $code" -ForegroundColor Yellow
+    Write-Host 'Waiting up to 2 minutes...'
+    $deadline = (Get-Date).AddMinutes(2)
+    while (-not $ChatId -and (Get-Date) -lt $deadline) {
+      $hit = (Invoke-RestMethod "https://api.telegram.org/bot$Token/getUpdates").result |
+        Where-Object { $_.message.chat.type -eq 'private' -and ([string]$_.message.text).Trim() -eq $code } | Select-Object -Last 1
+      if ($hit) {
+        $ChatId = [string]$hit.message.chat.id
+        Write-Host "Paired with $($hit.message.from.first_name) (@$($hit.message.from.username)), chat $ChatId"
+      } else { Start-Sleep -Seconds 3 }
     }
-    if (-not $ChatId) { throw 'No chat found. Message your bot first, or pass -ChatId.' }
+    if (-not $ChatId) { throw 'Pairing timed out. Run again and send the code, or pass -ChatId.' }
   }
 } elseif (-not $ChatId) { $ChatId = '0' }
 Write-Host "Alerts will go to chat $ChatId"
 
 # ---------- 2. Files (folder locked to SYSTEM + Administrators: it holds the token) ----------
+function Initialize-SecureDir([string]$path) {
+  # These scripts run as SYSTEM, so a folder a normal user could write to would be a privilege-escalation path.
+  $adminSid = '*S-1-5-32-544'; $systemSid = '*S-1-5-18'
+  if (Test-Path -LiteralPath $path) {
+    $item = Get-Item -LiteralPath $path -Force
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "$path is a link/junction. Remove it and re-run." }
+    $owner = (Get-Acl -LiteralPath $path).GetOwner([Security.Principal.SecurityIdentifier]).Value
+    if ($owner -notin 'S-1-5-18', 'S-1-5-32-544') {
+      throw "$path already exists and is owned by $owner, not SYSTEM/Administrators. Inspect it, delete it, then re-run."
+    }
+  } else {
+    New-Item -ItemType Directory -Path $path | Out-Null
+  }
+  # Lock the folder before anything is written into it; then re-apply to anything already inside.
+  icacls $path /setowner $adminSid | Out-Null
+  if ($LASTEXITCODE) { throw "icacls /setowner failed on $path" }
+  icacls $path /inheritance:r /grant:r "${systemSid}:(OI)(CI)F" "${adminSid}:(OI)(CI)F" | Out-Null
+  if ($LASTEXITCODE) { throw "icacls could not lock $path" }
+  if (Get-ChildItem -LiteralPath $path -Force | Select-Object -First 1) {
+    icacls "$path\*" /reset /T /C | Out-Null
+  }
+}
+
 if ($PSCmdlet.ShouldProcess($dir, 'Create folder, lock permissions, copy scripts, write config')) {
-  New-Item -ItemType Directory -Force $dir | Out-Null
-  icacls $dir /inheritance:r /grant:r 'SYSTEM:(OI)(CI)F' 'Administrators:(OI)(CI)F' | Out-Null
+  Initialize-SecureDir $dir
   Copy-Item (Join-Path $srcDir '*.ps1') $dir -Force
   @{ token = $Token; chat_id = $ChatId } | ConvertTo-Json | Set-Content -Encoding UTF8 (Join-Path $dir 'config.json')
 }

@@ -32,7 +32,13 @@ try {
     } catch {}
   }
   $since = $last.AddSeconds(-5)
-  function ToV4($ip) { if ($ip -match '^(?:::ffff:)?(\d{1,3}(?:\.\d{1,3}){3})$') { return $Matches[1] } return $null }
+  function ToV4($ip) {
+  # strict: dotted-quad (optionally IPv4-mapped) that .NET also accepts as a valid IPv4 address
+  if ([string]$ip -notmatch '^(?:::ffff:)?(\d{1,3}(?:\.\d{1,3}){3})$') { return $null }
+  $a = $null
+  if ([Net.IPAddress]::TryParse($Matches[1], [ref]$a) -and $a.AddressFamily -eq [Net.Sockets.AddressFamily]::InterNetwork) { return $a.ToString() }
+  return $null
+}
   function IsLocalIp($ip) { $v = ToV4 $ip; return (-not $v) -or $v.StartsWith('127.') -or $v -eq '0.0.0.0' }
   $alerts = New-Object Collections.ArrayList     # @{key; text; coolKey}
   $fails = @{}                                    # ip -> @{users; count; keys}

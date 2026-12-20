@@ -38,7 +38,7 @@ cd telewatch-windows
 .\Install.ps1
 ```
 
-The installer asks for your bot token, finds your chat ID automatically (send your bot any message when prompted), registers the tasks, and sends a confirmation message.
+The installer asks for your bot token, then prints a one-time code. Send that code to your bot in Telegram and the installer pairs with exactly that chat (so a stranger who messages your bot can't hijack the alerts). It then registers the tasks and sends a confirmation message.
 
 Options:
 
@@ -78,6 +78,7 @@ The installer also turns on Windows' *Logon* audit policy (success and failure) 
 ## Security notes
 
 - The bot token is stored in `C:\ProgramData\TelegramPowerAlert\config.json`. The folder's permissions are locked to `SYSTEM` and `Administrators`. Anyone with admin rights on the PC can read it.
+- The scripts in that folder run as `SYSTEM`, so the installer refuses to reuse a pre-existing folder that is owned by anyone other than `SYSTEM`/`Administrators` (or is a junction), locks the folder before writing into it, and resets permissions on anything already inside.
 - Telegram bot messages are not end-to-end encrypted. Alerts contain the PC name, usernames and source IPs.
 - If you ever paste your token anywhere public, revoke it with `/revokentoken` in @BotFather and update `config.json`.
 - Never commit `config.json`. It's in `.gitignore`.
@@ -89,7 +90,7 @@ The installer also turns on Windows' *Logon* audit policy (success and failure) 
 - **Shutdown alert is best-effort.** It fires when shutdown starts; Windows may stop the task if shutdown is extremely fast.
 - **Chrome Remote Desktop** logs the client IP with the last number zeroed (e.g. `152.58.86.0`), and when the connection is relayed through Google no client IP is logged at all, so the alert says "hidden".
 - **Remote tools other than Chrome Remote Desktop**: you get a start/stop alert for the tool, not per-connection alerts.
-- **IPv6-only remote sources are ignored.**
+- **IPv6 remote sources are ignored by design (IPv4-only alerts).** This is a real detection gap: someone connecting from an IPv6-only address will not trigger RDP / network-logon / failed-login alerts. If your network uses IPv6, don't rely on those alerts alone. Showing IPv6 is a welcome contribution.
 - **Network-logon alerts can be chatty** on a PC with file sharing open (port 445). Each user+IP pair is limited to one alert per 10 minutes.
 - Remote *outgoing* connections made from the PC are not monitored.
 
