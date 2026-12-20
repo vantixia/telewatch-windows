@@ -79,24 +79,25 @@ if (-not $WhatIfPreference) {
 Write-Host "Alerts will go to chat $ChatId"
 
 # ---------- 2. Files (folder locked to SYSTEM + Administrators: it holds the token) ----------
+function Assert-NoLinks([string]$path) {
+  # Refuse to run recursive ACL/owner changes if anything inside could redirect them (symlinks, junctions, hard links).
+  $stack = New-Object Collections.Stack
+  $stack.Push($path)
+  while ($stack.Count -gt 0) {
+    foreach ($i in Get-ChildItem -LiteralPath $stack.Pop() -Force) {
+      if ($i.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Found a link inside the data folder: $($i.FullName). Inspect it, remove it, then re-run." }
+      if ($i.PSIsContainer) { $stack.Push($i.FullName) }
+      elseif (@(fsutil hardlink list $i.FullName | Where-Object { $_ }).Count -gt 1) { throw "Found a hard link inside the data folder: $($i.FullName). Inspect it, remove it, then re-run." }
+    }
+  }
+}
+
 function Initialize-SecureDir([string]$path) {
   # These scripts run as SYSTEM, so a folder (or file in it) that a normal user could write to is a privilege-escalation path.
   $adminSid = '*S-1-5-32-544'; $systemSid = '*S-1-5-18'
-  if (Test-Path -LiteralPath $path) {
-    $item = Get-Item -LiteralPath $path -Force
-    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "$path is a link/junction. Remove it and re-run." }
-    $owner = (Get-Acl -LiteralPath $path).GetOwner([Security.Principal.SecurityIdentifier]).Value
-    if ($owner -notin 'S-1-5-18', 'S-1-5-32-544') {
-      throw "$path already exists and is owned by $owner, not SYSTEM/Administrators. Inspect it, delete it, then re-run."
-    }
-    # Take ownership of everything already inside first (an owner can always re-grant itself access), then lock the ACLs.
-    icacls $path /setowner $adminSid /T /C | Out-Null
-    if ($LASTEXITCODE) { throw "icacls could not take ownership of the contents of $path" }
-    icacls $path /inheritance:r /grant:r "${systemSid}:(OI)(CI)F" "${adminSid}:(OI)(CI)F" | Out-Null
-    if ($LASTEXITCODE) { throw "icacls could not lock $path" }
-    if (Get-ChildItem -LiteralPath $path -Force | Select-Object -First 1) { icacls "$path\*" /reset /T /C | Out-Null }
-  } else {
-    # Create the folder with its locked ACL in one step so there is no window where a normal user can write into it.
+  if (-not (Test-Path -LiteralPath $path)) {
+    # Created with its locked ACL in one step. If someone else wins a race and creates it first, this is a no-op
+    # and the validation below catches it - so it is always run, whether we created the folder or it already existed.
     $sec = New-Object Security.AccessControl.DirectorySecurity
     $sec.SetAccessRuleProtection($true, $false)
     foreach ($sid in 'S-1-5-18', 'S-1-5-32-544') {
@@ -104,8 +105,25 @@ function Initialize-SecureDir([string]$path) {
       $sec.AddAccessRule($rule)
     }
     [IO.Directory]::CreateDirectory($path, $sec) | Out-Null
-    icacls $path /setowner $adminSid | Out-Null
-    if ($LASTEXITCODE) { throw "icacls /setowner failed on $path" }
+  }
+  $item = Get-Item -LiteralPath $path -Force
+  if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "$path is a link/junction. Remove it and re-run." }
+  $owner = (Get-Acl -LiteralPath $path).GetOwner([Security.Principal.SecurityIdentifier]).Value
+  if ($owner -notin 'S-1-5-18', 'S-1-5-32-544') {
+    throw "$path already exists and is owned by $owner, not SYSTEM/Administrators. Inspect it, delete it, then re-run."
+  }
+  # 1. Lock the folder itself first so nobody can add entries (e.g. a junction) while we work on the contents.
+  icacls $path /setowner $adminSid | Out-Null
+  if ($LASTEXITCODE) { throw "icacls /setowner failed on $path" }
+  icacls $path /inheritance:r /grant:r "${systemSid}:(OI)(CI)F" "${adminSid}:(OI)(CI)F" | Out-Null
+  if ($LASTEXITCODE) { throw "icacls could not lock $path" }
+  # 2. Contents: bail out on any link, then take ownership and reset ACLs (/L = never follow links).
+  Assert-NoLinks $path
+  if (Get-ChildItem -LiteralPath $path -Force | Select-Object -First 1) {
+    icacls "$path\*" /setowner $adminSid /T /C /L | Out-Null
+    if ($LASTEXITCODE) { throw "icacls could not take ownership of the contents of $path" }
+    icacls "$path\*" /reset /T /C /L | Out-Null
+    if ($LASTEXITCODE) { throw "icacls could not reset permissions inside $path" }
   }
 }
 
