@@ -80,7 +80,7 @@ Write-Host "Alerts will go to chat $ChatId"
 
 # ---------- 2. Files (folder locked to SYSTEM + Administrators: it holds the token) ----------
 function Initialize-SecureDir([string]$path) {
-  # These scripts run as SYSTEM, so a folder a normal user could write to would be a privilege-escalation path.
+  # These scripts run as SYSTEM, so a folder (or file in it) that a normal user could write to is a privilege-escalation path.
   $adminSid = '*S-1-5-32-544'; $systemSid = '*S-1-5-18'
   if (Test-Path -LiteralPath $path) {
     $item = Get-Item -LiteralPath $path -Force
@@ -89,22 +89,36 @@ function Initialize-SecureDir([string]$path) {
     if ($owner -notin 'S-1-5-18', 'S-1-5-32-544') {
       throw "$path already exists and is owned by $owner, not SYSTEM/Administrators. Inspect it, delete it, then re-run."
     }
+    # Take ownership of everything already inside first (an owner can always re-grant itself access), then lock the ACLs.
+    icacls $path /setowner $adminSid /T /C | Out-Null
+    if ($LASTEXITCODE) { throw "icacls could not take ownership of the contents of $path" }
+    icacls $path /inheritance:r /grant:r "${systemSid}:(OI)(CI)F" "${adminSid}:(OI)(CI)F" | Out-Null
+    if ($LASTEXITCODE) { throw "icacls could not lock $path" }
+    if (Get-ChildItem -LiteralPath $path -Force | Select-Object -First 1) { icacls "$path\*" /reset /T /C | Out-Null }
   } else {
-    New-Item -ItemType Directory -Path $path | Out-Null
-  }
-  # Lock the folder before anything is written into it; then re-apply to anything already inside.
-  icacls $path /setowner $adminSid | Out-Null
-  if ($LASTEXITCODE) { throw "icacls /setowner failed on $path" }
-  icacls $path /inheritance:r /grant:r "${systemSid}:(OI)(CI)F" "${adminSid}:(OI)(CI)F" | Out-Null
-  if ($LASTEXITCODE) { throw "icacls could not lock $path" }
-  if (Get-ChildItem -LiteralPath $path -Force | Select-Object -First 1) {
-    icacls "$path\*" /reset /T /C | Out-Null
+    # Create the folder with its locked ACL in one step so there is no window where a normal user can write into it.
+    $sec = New-Object Security.AccessControl.DirectorySecurity
+    $sec.SetAccessRuleProtection($true, $false)
+    foreach ($sid in 'S-1-5-18', 'S-1-5-32-544') {
+      $rule = New-Object Security.AccessControl.FileSystemAccessRule((New-Object Security.Principal.SecurityIdentifier $sid), 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
+      $sec.AddAccessRule($rule)
+    }
+    [IO.Directory]::CreateDirectory($path, $sec) | Out-Null
+    icacls $path /setowner $adminSid | Out-Null
+    if ($LASTEXITCODE) { throw "icacls /setowner failed on $path" }
   }
 }
 
 if ($PSCmdlet.ShouldProcess($dir, 'Create folder, lock permissions, copy scripts, write config')) {
   Initialize-SecureDir $dir
-  Copy-Item (Join-Path $srcDir '*.ps1') $dir -Force
+  # Delete first, then copy: never write through a pre-existing file or hard link.
+  foreach ($f in Get-ChildItem (Join-Path $srcDir '*.ps1')) {
+    $target = Join-Path $dir $f.Name
+    if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Force }
+    Copy-Item $f.FullName $target
+    $o = (Get-Acl -LiteralPath $target).GetOwner([Security.Principal.SecurityIdentifier]).Value
+    if ($o -notin 'S-1-5-18', 'S-1-5-32-544') { throw "$target is owned by $o after copy - aborting." }
+  }
   @{ token = $Token; chat_id = $ChatId } | ConvertTo-Json | Set-Content -Encoding UTF8 (Join-Path $dir 'config.json')
 }
 
