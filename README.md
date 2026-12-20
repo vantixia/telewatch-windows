@@ -78,7 +78,7 @@ The installer also turns on Windows' *Logon* audit policy (success and failure) 
 ## Security notes
 
 - The bot token is stored in `C:\ProgramData\TelegramPowerAlert\config.json`. The folder's permissions are locked to `SYSTEM` and `Administrators`. Anyone with admin rights on the PC can read it.
-- The scripts in that folder run as `SYSTEM`, so the installer refuses to reuse a pre-existing folder that is owned by anyone other than `SYSTEM`/`Administrators` (or is a junction), locks the folder before writing into it, and resets permissions on anything already inside.
+- The scripts in that folder run as `SYSTEM`, so the installer refuses to reuse a pre-existing folder that is owned by anyone other than `SYSTEM`/`Administrators`, is a junction, or contains any subfolder or link; it locks the folder before touching its contents and takes ownership of any files already inside.
 - Telegram bot messages are not end-to-end encrypted. Alerts contain the PC name, usernames and source IPs.
 - If you ever paste your token anywhere public, revoke it with `/revokentoken` in @BotFather and update `config.json`.
 - Never commit `config.json`. It's in `.gitignore`.

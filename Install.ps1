@@ -117,7 +117,12 @@ function Initialize-SecureDir([string]$path) {
   if ($LASTEXITCODE) { throw "icacls /setowner failed on $path" }
   icacls $path /inheritance:r /grant:r "${systemSid}:(OI)(CI)F" "${adminSid}:(OI)(CI)F" | Out-Null
   if ($LASTEXITCODE) { throw "icacls could not lock $path" }
-  # 2. Contents: bail out on any link, then take ownership and reset ACLs (/L = never follow links).
+  # 2. Contents. TeleWatch's folder never has subfolders, and the top level is already locked, so refusing any subfolder
+  #    means there is no deeper level an attacker could swap a link into while we work. Files: bail out on links, then
+  #    take ownership and reset ACLs (/L = never follow links).
+  if (Get-ChildItem -LiteralPath $path -Force -Directory | Select-Object -First 1) {
+    throw "Unexpected subfolder inside $path. Inspect the folder, remove it, then re-run."
+  }
   Assert-NoLinks $path
   if (Get-ChildItem -LiteralPath $path -Force | Select-Object -First 1) {
     icacls "$path\*" /setowner $adminSid /T /C /L | Out-Null
