@@ -23,6 +23,13 @@ function FmtT($t) { [TimeZoneInfo]::ConvertTimeFromUtc($t.ToUniversalTime(), $is
 function Em($cp) { [char]::ConvertFromUtf32($cp) }
 function Get-Hash($s) { $sha = [Security.Cryptography.SHA1]::Create(); (([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($s)))) -replace '-', '') }
 
+function Clip($v, [int]$max = 64) {
+  # event-derived text is attacker-controlled: strip control characters and cap the length before it goes into an alert
+  $t = ([string]$v) -replace '[\x00-\x1F\x7F]', '?'
+  if ($t.Length -gt $max) { return $t.Substring(0, $max) + '...' }
+  return $t
+}
+
 function ToV4($ip) {
   # strict: dotted-quad (optionally IPv4-mapped) that .NET also accepts as a valid IPv4 address
   if ([string]$ip -notmatch '^(?:::ffff:)?(\d{1,3}(?:\.\d{1,3}){3})$') { return $null }
@@ -33,13 +40,23 @@ function ToV4($ip) {
 function IsLocalIp($ip) { $v = ToV4 $ip; return (-not $v) -or $v.StartsWith('127.') -or $v -eq '0.0.0.0' }
 
 $cfg = Get-Content "$dir\config.json" -Raw | ConvertFrom-Json
-function Send-Telegram($text) {
+function Send-Telegram($text, [switch]$IsFallback) {
+  if ($text.Length -gt 3500) { $text = $text.Substring(0, 3500) + '...' }   # Telegram's hard limit is 4096
   if ($env:TELEWATCH_DRYRUN) { Add-Content "$dir\dryrun.txt" "---`n$text"; return $true }
   for ($i = 0; $i -lt 3; $i++) {
     try {
       Invoke-RestMethod -Method Post -TimeoutSec 8 -Uri "https://api.telegram.org/bot$($cfg.token)/sendMessage" -Body @{ chat_id = $cfg.chat_id; text = $text } | Out-Null
       return $true
-    } catch { Log "send failed: $($_.Exception.Message)"; Start-Sleep -Seconds 2 }
+    } catch {
+      $code = 0; try { $code = [int]$_.Exception.Response.StatusCode } catch {}
+      if ($code -eq 400 -and -not $IsFallback) {
+        # Telegram refused this particular message (bad request) - retrying can never succeed and would stall monitoring forever.
+        Log "Telegram rejected an alert as malformed (HTTP 400); sending a short fallback instead"
+        [void](Send-Telegram "$(Em 0x26A0) An alert on $pc was rejected by Telegram (HTTP 400) and could not be delivered. See alert.log." -IsFallback)
+        return $true
+      }
+      Log "send failed: $($_.Exception.Message)"; Start-Sleep -Seconds 2
+    }
   }
   return $false
 }
@@ -120,7 +137,7 @@ try {
       if (IsLocalIp $ip) { continue }
       $rdpIps[$ip] = 1
       $what = if ($e.Id -eq 25) { 'reconnected' } else { 'logged in' }
-      [void]$alerts.Add(@{ text = "$(Em 0x1F6A8) REMOTE DESKTOP (RDP) - $what`nPC: $pc`nUser: $($x.User)`nFrom IP: $ip`nTime: $(FmtT $e.TimeCreated)" })
+      [void]$alerts.Add(@{ text = "$(Em 0x1F6A8) REMOTE DESKTOP (RDP) - $what`nPC: $pc`nUser: $(Clip $x.User)`nFrom IP: $ip`nTime: $(FmtT $e.TimeCreated)" })
     } catch { Skip-BadEvent 'RDP' $e $_ }
   }
 
@@ -136,35 +153,42 @@ try {
       if ((IsLocalIp $ip) -or ($lt -notin '3', '10')) { continue }
       if ($e.Id -eq 4625) {
         if (-not $fails.ContainsKey($ip)) { $fails[$ip] = [pscustomobject]@{ Users = @{}; N = 0; Time = $e.TimeCreated } }
-        $fails[$ip].N++; $fails[$ip].Users[$user] = 1
+        $fails[$ip].N++; if ($fails[$ip].Users.Count -lt 10) { $fails[$ip].Users[$user] = 1 }
         continue
       }
       if ($user -match '\$$' -or $user -in 'ANONYMOUS LOGON', '-' -or -not $user) { continue }
       if ($lt -eq '10') {
         if ($rdpIps.ContainsKey($ip)) { continue }     # already reported via the RDP session log
         $rdpIps[$ip] = 1
-        [void]$alerts.Add(@{ text = "$(Em 0x1F6A8) REMOTE DESKTOP (RDP) logon`nPC: $pc`nUser: $user`nFrom IP: $ip`nTime: $(FmtT $e.TimeCreated)" })
+        [void]$alerts.Add(@{ text = "$(Em 0x1F6A8) REMOTE DESKTOP (RDP) logon`nPC: $pc`nUser: $(Clip $user)`nFrom IP: $ip`nTime: $(FmtT $e.TimeCreated)" })
       } else {
         if ($rdpIps.ContainsKey($ip)) { continue }     # RDP's pre-auth (NLA) step, not a separate event
         $ck = "net:$user|$ip"
         if (($cool.ContainsKey($ck) -and ($nowEpoch - $cool[$ck]) -lt 600) -or $batchSeen.ContainsKey($ck)) { continue }
         $batchSeen[$ck] = 1
-        [void]$alerts.Add(@{ coolKey = $ck; text = "$(Em 0x1F310) NETWORK LOGON from another device`nPC: $pc`nUser: $user`nFrom IP: $ip`nTime: $(FmtT $e.TimeCreated)" })
+        [void]$alerts.Add(@{ coolKey = $ck; text = "$(Em 0x1F310) NETWORK LOGON from another device`nPC: $pc`nUser: $(Clip $user)`nFrom IP: $ip`nTime: $(FmtT $e.TimeCreated)" })
       }
     } catch { Skip-BadEvent 'Security' $e $_ }
   }
 
   # ---- OpenSSH server (only if installed) ----
+  # Anchored to the start of the sshd line and to its fixed "from <ip> port <n>" tail, so a hostile username (which may contain
+  # spaces or the words "Accepted"/"from"/"port") cannot forge or hide an entry. The greedy user group always ends at the LAST
+  # " from <ip> port <n>", which is the part sshd itself appends.
+  $sshPrefix = '(?s)^\s*(?:sshd:\s*)?(?:PID\s+\d+:\s*)?'
+  $sshTail   = ' from (\S+) port \d+(?:\s+ssh2.*)?$'
   foreach ($e in $events['ssh']) {
     try {
       $m = $e.Message
-      if ($m -match 'Accepted (\S+) for (\S+) from (\S+) port') {
+      if ($m -match ($sshPrefix + 'Accepted (\S+) for (.+)' + $sshTail)) {
         $v4 = ToV4 $Matches[3]; if (-not $v4) { continue }
-        [void]$alerts.Add(@{ text = "$(Em 0x1F511) SSH LOGIN ACCEPTED ($($Matches[1]))`nPC: $pc`nUser: $($Matches[2])`nFrom IP: $v4`nTime: $(FmtT $e.TimeCreated)" })
-      } elseif ($m -match 'Failed (\S+) for (invalid user )?(\S+) from (\S+) port') {
-        $fu = $Matches[3]; $ip = ToV4 $Matches[4]; if (-not $ip) { continue }
+        [void]$alerts.Add(@{ text = "$(Em 0x1F511) SSH LOGIN ACCEPTED ($(Clip $Matches[1] 20))`nPC: $pc`nUser: $(Clip $Matches[2])`nFrom IP: $v4`nTime: $(FmtT $e.TimeCreated)" })
+      } elseif ($m -match ($sshPrefix + 'Failed (\S+) for (?:invalid user )?(.+)' + $sshTail)) {
+        $fu = $Matches[2]; $ip = ToV4 $Matches[3]; if (-not $ip) { continue }
         if (-not $fails.ContainsKey($ip)) { $fails[$ip] = [pscustomobject]@{ Users = @{}; N = 0; Time = $e.TimeCreated } }
-        $fails[$ip].N++; $fails[$ip].Users[$fu] = 1
+        $fails[$ip].N++; if ($fails[$ip].Users.Count -lt 10) { $fails[$ip].Users[$fu] = 1 }
+      } elseif ($m -match ($sshPrefix + '(?:Accepted|Failed)\b')) {
+        throw 'sshd Accepted/Failed line did not match the expected format'
       }
     } catch { Skip-BadEvent 'SSH' $e $_ }
   }
@@ -184,7 +208,7 @@ try {
   foreach ($e in $crd) {
     try {
       if ($e.Message -match 'Client connected: (\S+)') {
-        $cid = $Matches[1].TrimEnd('.'); $acct = ($cid -split '/')[0]
+        $cid = $Matches[1].TrimEnd('.'); $acct = Clip (($cid -split '/')[0])
         $age = ($nowUtc - $e.TimeCreated.ToUniversalTime()).TotalSeconds
         if (-not $ipByClient.ContainsKey($cid) -and $age -lt 20) {   # the IP line normally follows within a few seconds
           if ($null -eq $deferMin -or $e.RecordId -lt $deferMin) { $deferMin = [long]$e.RecordId }
@@ -193,7 +217,7 @@ try {
         $ipText = if ($ipByClient.ContainsKey($cid)) { $ipByClient[$cid] } else { 'hidden (relayed via Google)' }
         [void]$alerts.Add(@{ text = "$(Em 0x1F6A8) CHROME REMOTE DESKTOP - connected`nPC: $pc`nAccount: $acct`nFrom IP: $ipText`nTime: $(FmtT $e.TimeCreated)" })
       } elseif ($e.Message -match 'Client disconnected: (\S+)') {
-        $acct = ($Matches[1] -split '/')[0]
+        $acct = Clip (($Matches[1] -split '/')[0])
         [void]$alerts.Add(@{ text = "$(Em 0x1F4F4) CHROME REMOTE DESKTOP - disconnected`nPC: $pc`nAccount: $acct`nTime: $(FmtT $e.TimeCreated)" })
       }
     } catch { Skip-BadEvent 'Chrome Remote Desktop' $e $_ }
@@ -204,7 +228,7 @@ try {
   foreach ($ip in @($fails.Keys)) {
     $f = $fails[$ip]; $ck = "fail:$ip"
     if ($cool.ContainsKey($ck) -and ($nowEpoch - $cool[$ck]) -lt 300) { continue }
-    $users = ($f.Users.Keys | Select-Object -First 3) -join ', '
+    $users = ($f.Users.Keys | Select-Object -First 3 | ForEach-Object { Clip $_ }) -join ', '
     [void]$alerts.Add(@{ coolKey = $ck; text = "$(Em 0x26A0) FAILED REMOTE LOGINS`nPC: $pc`nAttempts: $($f.N)`nUser(s): $users`nFrom IP: $ip`nTime: $(FmtT $f.Time)" })
   }
 
