@@ -25,10 +25,12 @@ function Get-Hash($s) { $sha = [Security.Cryptography.SHA1]::Create(); (([BitCon
 
 function Clip($v, [int]$max = 64) {
   # event-derived text is attacker-controlled: strip control characters and cap the length before it goes into an alert
-  $t = ([string]$v) -replace '[\x00-\x1F\x7F]', '?'
+  $t = ([string]$v) -replace '[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]', '?'   # control, invisible/format (bidi, zero-width) and line/paragraph separators
   if ($t.Length -gt $max) { return $t.Substring(0, $max) + '...' }
   return $t
 }
+
+function Q($v) { return '"' + (Clip $v) + '"' }   # usernames are untrusted: quote them so their boundaries are visible
 
 function ToV4($ip) {
   # strict: dotted-quad (optionally IPv4-mapped) that .NET also accepts as a valid IPv4 address
@@ -37,6 +39,7 @@ function ToV4($ip) {
   if ([Net.IPAddress]::TryParse($Matches[1], [ref]$a) -and $a.AddressFamily -eq [Net.Sockets.AddressFamily]::InterNetwork) { return $a.ToString() }
   return $null
 }
+function IsIpText($t) { $o = $null; return [Net.IPAddress]::TryParse([string]$t, [ref]$o) }
 function IsLocalIp($ip) { $v = ToV4 $ip; return (-not $v) -or $v.StartsWith('127.') -or $v -eq '0.0.0.0' }
 
 $cfg = Get-Content "$dir\config.json" -Raw | ConvertFrom-Json
@@ -50,10 +53,12 @@ function Send-Telegram($text, [switch]$IsFallback) {
     } catch {
       $code = 0; try { $code = [int]$_.Exception.Response.StatusCode } catch {}
       if ($code -eq 400 -and -not $IsFallback) {
-        # Telegram refused this particular message (bad request) - retrying can never succeed and would stall monitoring forever.
-        Log "Telegram rejected an alert as malformed (HTTP 400); sending a short fallback instead"
-        [void](Send-Telegram "$(Em 0x26A0) An alert on $pc was rejected by Telegram (HTTP 400) and could not be delivered. See alert.log." -IsFallback)
-        return $true
+        # Telegram refused this particular message (bad request): retrying it can never work and would stall monitoring forever.
+        # Keep a cleaned copy and Telegram's reason in alert.log, then try a short fixed alert. Only if THAT is delivered do we
+        # report success; if it is not (e.g. "chat not found" - a configuration error), the run is retried instead of losing alerts.
+        $why = ''; try { $why = [string]$_.ErrorDetails.Message } catch {}
+        Log "Telegram rejected an alert (HTTP 400: $(Clip $why 200)). Dropped text: $((Clip $text 400) -replace '\s+', ' ')"
+        return (Send-Telegram "$(Em 0x26A0) An alert on $pc was rejected by Telegram (HTTP 400) and could not be delivered. See alert.log." -IsFallback)
       }
       Log "send failed: $($_.Exception.Message)"; Start-Sleep -Seconds 2
     }
@@ -137,7 +142,7 @@ try {
       if (IsLocalIp $ip) { continue }
       $rdpIps[$ip] = 1
       $what = if ($e.Id -eq 25) { 'reconnected' } else { 'logged in' }
-      [void]$alerts.Add(@{ text = "$(Em 0x1F6A8) REMOTE DESKTOP (RDP) - $what`nPC: $pc`nUser: $(Clip $x.User)`nFrom IP: $ip`nTime: $(FmtT $e.TimeCreated)" })
+      [void]$alerts.Add(@{ text = "$(Em 0x1F6A8) REMOTE DESKTOP (RDP) - $what`nPC: $pc`nUser: $(Q $x.User)`nFrom IP: $ip`nTime: $(FmtT $e.TimeCreated)" })
     } catch { Skip-BadEvent 'RDP' $e $_ }
   }
 
@@ -160,13 +165,13 @@ try {
       if ($lt -eq '10') {
         if ($rdpIps.ContainsKey($ip)) { continue }     # already reported via the RDP session log
         $rdpIps[$ip] = 1
-        [void]$alerts.Add(@{ text = "$(Em 0x1F6A8) REMOTE DESKTOP (RDP) logon`nPC: $pc`nUser: $(Clip $user)`nFrom IP: $ip`nTime: $(FmtT $e.TimeCreated)" })
+        [void]$alerts.Add(@{ text = "$(Em 0x1F6A8) REMOTE DESKTOP (RDP) logon`nPC: $pc`nUser: $(Q $user)`nFrom IP: $ip`nTime: $(FmtT $e.TimeCreated)" })
       } else {
         if ($rdpIps.ContainsKey($ip)) { continue }     # RDP's pre-auth (NLA) step, not a separate event
         $ck = "net:$user|$ip"
         if (($cool.ContainsKey($ck) -and ($nowEpoch - $cool[$ck]) -lt 600) -or $batchSeen.ContainsKey($ck)) { continue }
         $batchSeen[$ck] = 1
-        [void]$alerts.Add(@{ coolKey = $ck; text = "$(Em 0x1F310) NETWORK LOGON from another device`nPC: $pc`nUser: $(Clip $user)`nFrom IP: $ip`nTime: $(FmtT $e.TimeCreated)" })
+        [void]$alerts.Add(@{ coolKey = $ck; text = "$(Em 0x1F310) NETWORK LOGON from another device`nPC: $pc`nUser: $(Q $user)`nFrom IP: $ip`nTime: $(FmtT $e.TimeCreated)" })
       }
     } catch { Skip-BadEvent 'Security' $e $_ }
   }
@@ -180,11 +185,20 @@ try {
   foreach ($e in $events['ssh']) {
     try {
       $m = $e.Message
+      if ($m -match ($sshPrefix + '(?:Accepted|Failed)\b')) {
+        # sshd appends exactly one "from <ip> port <n>"; a second one can only come from attacker-influenced text (username,
+        # certificate ID), so we refuse to guess which is real.
+        if ([regex]::Matches($m, '\sfrom\s\S+\sport\s\d+').Count -gt 1) { throw 'ambiguous sshd line (more than one "from <ip> port <n>")' }
+      }
       if ($m -match ($sshPrefix + 'Accepted (\S+) for (.+)' + $sshTail)) {
-        $v4 = ToV4 $Matches[3]; if (-not $v4) { continue }
-        [void]$alerts.Add(@{ text = "$(Em 0x1F511) SSH LOGIN ACCEPTED ($(Clip $Matches[1] 20))`nPC: $pc`nUser: $(Clip $Matches[2])`nFrom IP: $v4`nTime: $(FmtT $e.TimeCreated)" })
+        $meth = $Matches[1]; $usr = $Matches[2]; $addr = $Matches[3]
+        $v4 = ToV4 $addr
+        if (-not $v4) { if (IsIpText $addr) { continue } else { throw "unparseable source address '$(Clip $addr 40)'" } }   # real IPv6 = ignored by design
+        [void]$alerts.Add(@{ text = "$(Em 0x1F511) SSH LOGIN ACCEPTED ($(Clip $meth 20))`nPC: $pc`nUser: $(Q $usr)`nFrom IP: $v4`nTime: $(FmtT $e.TimeCreated)" })
       } elseif ($m -match ($sshPrefix + 'Failed (\S+) for (?:invalid user )?(.+)' + $sshTail)) {
-        $fu = $Matches[2]; $ip = ToV4 $Matches[3]; if (-not $ip) { continue }
+        $fu = $Matches[2]; $addr = $Matches[3]
+        $ip = ToV4 $addr
+        if (-not $ip) { if (IsIpText $addr) { continue } else { throw "unparseable source address '$(Clip $addr 40)'" } }
         if (-not $fails.ContainsKey($ip)) { $fails[$ip] = [pscustomobject]@{ Users = @{}; N = 0; Time = $e.TimeCreated } }
         $fails[$ip].N++; if ($fails[$ip].Users.Count -lt 10) { $fails[$ip].Users[$fu] = 1 }
       } elseif ($m -match ($sshPrefix + '(?:Accepted|Failed)\b')) {
@@ -228,7 +242,7 @@ try {
   foreach ($ip in @($fails.Keys)) {
     $f = $fails[$ip]; $ck = "fail:$ip"
     if ($cool.ContainsKey($ck) -and ($nowEpoch - $cool[$ck]) -lt 300) { continue }
-    $users = ($f.Users.Keys | Select-Object -First 3 | ForEach-Object { Clip $_ }) -join ', '
+    $users = ($f.Users.Keys | Select-Object -First 3 | ForEach-Object { Q $_ }) -join ', '
     [void]$alerts.Add(@{ coolKey = $ck; text = "$(Em 0x26A0) FAILED REMOTE LOGINS`nPC: $pc`nAttempts: $($f.N)`nUser(s): $users`nFrom IP: $ip`nTime: $(FmtT $f.Time)" })
   }
 
