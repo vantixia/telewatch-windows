@@ -1,12 +1,14 @@
 ﻿param([switch]$Test)
 # TeleWatch remote-login watcher.
-# Design notes (these exist because an earlier version re-sent the same alerts hundreds of times):
+# Design notes (these exist because earlier versions re-sent alerts hundreds of times or could lose them):
 #  - Progress is tracked per event log as a RecordId watermark, not as timestamps or a "seen" list.
 #  - Every alert text is also hashed into sent.log, so even if bookkeeping ever fails the same alert is never sent twice.
 #  - Runs are serialised with an exclusive file lock; a run that cannot get the lock exits instead of running unprotected.
 #  - State is written atomically, and every failure is logged to alert.log.
 #  - Each event is handled on its own: one malformed or hostile event is reported and skipped, never allowed to stall monitoring.
-#  - A cooldown only starts once its alert has really been delivered, so a failed send is retried, not suppressed.
+#  - FAILED logins have their own watermarks and are only read once per 5-minute window; the summary is computed straight from the
+#    event log, so there is no carried-over counter to lose, evict or double-count. Watermarks only advance after delivery.
+#  - Successful logins are never throttled.
 # TELEWATCH_DIR / TELEWATCH_DRYRUN are test hooks only; they are not set on a normal install.
 $ErrorActionPreference = 'Stop'
 $dir = if ($env:TELEWATCH_DIR) { $env:TELEWATCH_DIR } else { 'C:\ProgramData\TelegramPowerAlert' }
@@ -16,6 +18,8 @@ $logFile   = "$dir\alert.log"
 $inv = [Globalization.CultureInfo]::InvariantCulture
 $ist = [TimeZoneInfo]::FindSystemTimeZoneById('India Standard Time')
 $pc  = $env:COMPUTERNAME
+$failWindowSeconds = 300
+$failMaxEvents = 5000
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 function Log($m) { try { "$((Get-Date).ToString('s')) remote-watch: $m" | Add-Content $logFile } catch {} }
@@ -29,7 +33,6 @@ function Clip($v, [int]$max = 64) {
   if ($t.Length -gt $max) { return $t.Substring(0, $max) + '...' }
   return $t
 }
-
 function Q($v, [int]$max = 64) { return '"' + (Clip $v $max) + '"' }   # usernames are untrusted: quote them so their boundaries are visible
 
 function ToV4($ip) {
@@ -69,20 +72,26 @@ if ($Test) {
   if (Send-Telegram "$(Em 0x1F6A8) TEST: remote-login alerts are active on $pc`n$(FmtT ([DateTime]::UtcNow))") { exit 0 } else { exit 1 }
 }
 
-function Get-NewEvents($log, $sel, $after) {
-  try { return @(Get-WinEvent -LogName $log -FilterXPath "*[System[${sel}EventRecordID>$after]]" -ErrorAction Stop | Sort-Object RecordId) }
-  catch {
+function Get-NewEvents($log, $sel, $after, [int]$max = 0) {
+  try {
+    $q = @{ LogName = $log; FilterXPath = "*[System[${sel}EventRecordID>$after]]"; ErrorAction = 'Stop' }
+    if ($max -gt 0) { $q['MaxEvents'] = $max; $q['Oldest'] = $true }   # oldest first, so a capped read still continues where it stopped
+    return @(Get-WinEvent @q | Sort-Object RecordId)
+  } catch {
     if ($_.Exception.Message -notmatch 'No events were found|not found|does not exist') { Log "reading $log failed: $($_.Exception.Message)" }
     return @()
   }
 }
 function Get-NewestId($log) { try { return [long](Get-WinEvent -LogName $log -MaxEvents 1 -ErrorAction Stop).RecordId } catch { return [long]0 } }
 
+# Fail = true: failed-login sources, read at most once per window and capped per read.
 $src = [ordered]@{
-  ts  = @{ Log = 'Microsoft-Windows-TerminalServices-LocalSessionManager/Operational'; Sel = '(EventID=21 or EventID=25) and ' }
-  sec = @{ Log = 'Security'; Sel = '(EventID=4624 or EventID=4625) and ' }
-  ssh = @{ Log = 'OpenSSH/Operational'; Sel = '' }
-  crd = @{ Log = 'Application'; Sel = "Provider[@Name='chromoting'] and " }
+  ts   = @{ Log = 'Microsoft-Windows-TerminalServices-LocalSessionManager/Operational'; Sel = '(EventID=21 or EventID=25) and ' }
+  sec  = @{ Log = 'Security'; Sel = '(EventID=4624) and ' }
+  ssh  = @{ Log = 'OpenSSH/Operational'; Sel = '' }
+  crd  = @{ Log = 'Application'; Sel = "Provider[@Name='chromoting'] and " }
+  secf = @{ Log = 'Security'; Sel = '(EventID=4625) and '; Fail = $true }
+  sshf = @{ Log = 'OpenSSH/Operational'; Sel = ''; Fail = $true }
 }
 
 Start-Sleep -Seconds 4   # let related events (e.g. RDP's NLA step and the session event) all land first
@@ -102,25 +111,28 @@ try {
   $nowEpoch = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
   $nowUtc = [DateTime]::UtcNow
 
-  # ---- load state: one RecordId watermark per log + cooldowns (epoch seconds) ----
-  $wm = @{}; $cool = @{}; $pend = @{}
+  # ---- load state: one RecordId watermark per source, network-logon cooldowns, time of the last failed-login summary ----
+  $wm = @{}; $cool = @{}; $lastFail = [long]0
   if (Test-Path $stateFile) {
     try {
       $s = Get-Content $stateFile -Raw | ConvertFrom-Json
       foreach ($k in $src.Keys) { if ($null -ne $s.wm.$k) { $wm[$k] = [long]$s.wm.$k } }
       if ($s.cool) { foreach ($p in $s.cool.PSObject.Properties) { $cool[$p.Name] = [long]$p.Value } }
-      if ($s.pend) { foreach ($p in $s.pend.PSObject.Properties) { $pend[$p.Name] = [long]$p.Value } }
+      if ($null -ne $s.lastFail) { $lastFail = [long]$s.lastFail }
     } catch { Log "state unreadable, starting from now: $($_.Exception.Message)" }
   }
   foreach ($k in $src.Keys) {
     $newest = Get-NewestId $src[$k].Log
     if (-not $wm.ContainsKey($k) -or $wm[$k] -gt $newest) { $wm[$k] = $newest }   # first run (or cleared log): never alert on history
   }
+  $failDue = ($nowEpoch - $lastFail) -ge $failWindowSeconds
 
   $events = @{}; $newWm = @{}
   foreach ($k in $src.Keys) {
-    $events[$k] = @(Get-NewEvents $src[$k].Log $src[$k].Sel $wm[$k])
     $newWm[$k] = $wm[$k]
+    $isFail = [bool]$src[$k].Fail
+    if ($isFail -and -not $failDue) { $events[$k] = @(); continue }   # inside the window: leave them in the log, nothing is lost
+    $events[$k] = @(Get-NewEvents $src[$k].Log $src[$k].Sel $wm[$k] $(if ($isFail) { $failMaxEvents } else { 0 }))
     if ($events[$k].Count -gt 0) { $newWm[$k] = [long]($events[$k] | Select-Object -Last 1).RecordId }
   }
 
@@ -130,7 +142,14 @@ try {
   $batchSeen = @{}      # in-run de-duplication only; cooldowns are written after a successful send
   $unparseable = New-Object Collections.ArrayList
 
-  function New-FailBucket($t) { [pscustomobject]@{ Users = @{}; N = 0; Time = $t; Samples = (New-Object Collections.ArrayList) } }
+  function New-FailBucket($t) { [pscustomobject]@{ Users = (New-Object 'Collections.Generic.HashSet[string]'); N = 0; Time = $t; Samples = (New-Object Collections.ArrayList) } }
+  function Add-Fail($ip, $user, $t, $sample) {
+    # Users is a real HashSet: unlike a hashtable, a username such as "Count" or "Keys" cannot shadow its members.
+    if (-not $fails.ContainsKey($ip)) { $fails[$ip] = New-FailBucket $t }
+    $b = $fails[$ip]; $b.N++
+    if ($user -and $b.Users.Count -lt 10) { [void]$b.Users.Add([string]$user) }
+    if ($sample -and $b.Samples.Count -lt 2) { [void]$b.Samples.Add($sample) }
+  }
   function Skip-BadEvent($name, $e, $err) {
     Log "could not parse $name event $($e.RecordId): $($err.Exception.Message)"
     [void]$unparseable.Add("$name #$($e.RecordId)")
@@ -148,21 +167,15 @@ try {
     } catch { Skip-BadEvent 'RDP' $e $_ }
   }
 
-  # ---- Security log: network / RDP logons and failures ----
+  # ---- Security log: successful network / RDP logons ----
   # Fields are read from the event's Properties (no XML parsing), so unusual characters in a username cannot break us.
-  #   4624: 5=TargetUserName 8=LogonType 18=IpAddress     4625: 5=TargetUserName 10=LogonType 19=IpAddress
+  #   4624: 5=TargetUserName 8=LogonType 18=IpAddress
   foreach ($e in $events['sec']) {
     try {
       $p = $e.Properties
-      if ($e.Id -eq 4624) { $user = [string]$p[5].Value; $lt = [string]$p[8].Value; $ipRaw = [string]$p[18].Value }
-      else                { $user = [string]$p[5].Value; $lt = [string]$p[10].Value; $ipRaw = [string]$p[19].Value }
-      $ip = ToV4 $ipRaw
+      $user = [string]$p[5].Value; $lt = [string]$p[8].Value
+      $ip = ToV4 ([string]$p[18].Value)
       if ((IsLocalIp $ip) -or ($lt -notin '3', '10')) { continue }
-      if ($e.Id -eq 4625) {
-        if (-not $fails.ContainsKey($ip)) { $fails[$ip] = New-FailBucket $e.TimeCreated }
-        $fails[$ip].N++; if ($fails[$ip].Users.Count -lt 10) { $fails[$ip].Users[$user] = 1 }
-        continue
-      }
       if ($user -match '\$$' -or $user -in 'ANONYMOUS LOGON', '-' -or -not $user) { continue }
       if ($lt -eq '10') {
         if ($rdpIps.ContainsKey($ip)) { continue }     # already reported via the RDP session log
@@ -178,55 +191,65 @@ try {
     } catch { Skip-BadEvent 'Security' $e $_ }
   }
 
-  # ---- OpenSSH server (only if installed) ----
+  # ---- OpenSSH server: SUCCESSFUL logins (only if installed) ----
   # Anchored to the start of the sshd line and to its fixed "from <ip> port <n>" tail, so a hostile username (which may contain
-  # spaces or the words "Accepted"/"from"/"port") cannot forge or hide an entry. The greedy user group always ends at the LAST
-  # " from <ip> port <n>", which is the part sshd itself appends.
+  # spaces or the words "Accepted"/"from"/"port") cannot forge or hide an entry.
   $sshPrefix = '(?s)^\s*(?:sshd:\s*)?(?:PID\s+\d+:\s*)?'
   $sshTail   = ' from (\S+) port \d+(?:\s+ssh2.*)?$'
   foreach ($e in $events['ssh']) {
     try {
       $m = $e.Message
-      $isAcc  = [bool]($m -match ($sshPrefix + 'Accepted\b'))
-      $isFail = (-not $isAcc) -and [bool]($m -match ($sshPrefix + 'Failed\b'))
-      if (-not ($isAcc -or $isFail)) { continue }
+      if (-not ($m -match ($sshPrefix + 'Accepted\b'))) { continue }
       # Case rules are deliberate: the ambiguity count is case-INsensitive (conservative: any look-alike counts), while the
       # extraction patterns are case-SENSITIVE, because sshd's own text is always lowercase "from <ip> port <n>".
+      # sshd appends exactly one "from <ip> port <n>"; a second one can only come from attacker-influenced text (username,
+      # certificate ID), so we never guess which one is real.
       $ambiguous = [regex]::Matches($m, '\sfrom\s\S+\sport\s\d+', [Text.RegularExpressions.RegexOptions]::IgnoreCase).Count -gt 1
-
-      if ($isAcc) {
-        # A successful login is never dropped, never merged into a shared alert and never subject to a cooldown:
-        # if it cannot be verified it gets its own alert showing the cleaned raw line. The event number keeps distinct logins distinct.
-        if (-not $ambiguous -and $m -cmatch ($sshPrefix + 'Accepted (\S+) for (.+)' + $sshTail)) {
-          $meth = $Matches[1]; $usr = $Matches[2]; $addr = $Matches[3]
-          $v4 = ToV4 $addr
-          if ($v4) {
-            [void]$alerts.Add(@{ text = "$(Em 0x1F511) SSH LOGIN ACCEPTED ($(Clip $meth 20))`nPC: $pc`nUser: $(Q $usr)`nFrom IP: $v4`nTime: $(FmtT $e.TimeCreated)`nEvent: #$($e.RecordId)" })
-            continue
-          }
-          if (IsIpText $addr) { continue }   # a real IPv6 source: ignored by design (IPv4-only alerts)
+      # A successful login is never dropped, never merged into a shared alert and never subject to a cooldown:
+      # if it cannot be verified it gets its own alert showing the cleaned raw line. The event number keeps distinct logins distinct.
+      if (-not $ambiguous -and $m -cmatch ($sshPrefix + 'Accepted (\S+) for (.+)' + $sshTail)) {
+        $meth = $Matches[1]; $usr = $Matches[2]; $addr = $Matches[3]
+        $v4 = ToV4 $addr
+        if ($v4) {
+          [void]$alerts.Add(@{ text = "$(Em 0x1F511) SSH LOGIN ACCEPTED ($(Clip $meth 20))`nPC: $pc`nUser: $(Q $usr)`nFrom IP: $v4`nTime: $(FmtT $e.TimeCreated)`nEvent: #$($e.RecordId)" })
+          continue
         }
-        [void]$alerts.Add(@{ text = "$(Em 0x1F511) SSH LOGIN ACCEPTED (source could not be verified)`nPC: $pc`nRaw log line: $(Q $m 1000)`nTime: $(FmtT $e.TimeCreated)`nEvent: #$($e.RecordId)" })
-        continue
+        if (IsIpText $addr) { continue }   # a real IPv6 source: ignored by design (IPv4-only alerts)
       }
+      [void]$alerts.Add(@{ text = "$(Em 0x1F511) SSH LOGIN ACCEPTED (source could not be verified)`nPC: $pc`nRaw log line: $(Q $m 1000)`nTime: $(FmtT $e.TimeCreated)`nEvent: #$($e.RecordId)" })
+    } catch { Skip-BadEvent 'SSH' $e $_ }
+  }
 
-      # Failed attempts. For these sshd's own "from <ip> port <n> [ssh2]" is always the LAST thing on the line (nothing the
-      # client controls follows it), so even a username full of look-alike text cannot change which address we use.
+  # ---- FAILED logins (Security 4625 + sshd), read once per window ----
+  #   4625: 5=TargetUserName 10=LogonType 19=IpAddress
+  foreach ($e in $events['secf']) {
+    try {
+      $p = $e.Properties
+      $user = [string]$p[5].Value; $lt = [string]$p[10].Value
+      $ip = ToV4 ([string]$p[19].Value)
+      if ((IsLocalIp $ip) -or ($lt -notin '3', '10')) { continue }
+      Add-Fail $ip $user $e.TimeCreated $null
+    } catch { Skip-BadEvent 'Security' $e $_ }
+  }
+  foreach ($e in $events['sshf']) {
+    try {
+      $m = $e.Message
+      if (-not ($m -match ($sshPrefix + 'Failed\b'))) { continue }
+      $ambiguous = [regex]::Matches($m, '\sfrom\s\S+\sport\s\d+', [Text.RegularExpressions.RegexOptions]::IgnoreCase).Count -gt 1
+      # For failures sshd's own "from <ip> port <n> [ssh2]" is always the LAST thing on the line (nothing the client controls
+      # follows it), so even a username full of look-alike text cannot change which address we use.
       $addr = $null; $fu = ''
       if ($m -cmatch ($sshPrefix + 'Failed (\S+) for (?:invalid user )?(.+) from (\S+) port \d+(?: ssh2)?\s*$')) { $fu = $Matches[2]; $addr = $Matches[3] }
       elseif (-not $ambiguous -and $m -cmatch ($sshPrefix + 'Failed (\S+) for (?:invalid user )?(.+)' + $sshTail)) { $fu = $Matches[2]; $addr = $Matches[3] }
       if ($null -eq $addr) {
         # cannot tell where it came from: keep the evidence instead of discarding it
-        $ip = 'ambiguous source'
         Log "ambiguous sshd failure (event $($e.RecordId)): $(Clip $m 300)"
-      } else {
-        $ip = ToV4 $addr
-        if (-not $ip) { if (IsIpText $addr) { continue } else { throw "unparseable source address '$(Clip $addr 40)'" } }
+        Add-Fail 'ambiguous source' $null $e.TimeCreated (Q $m 160)
+        continue
       }
-      if (-not $fails.ContainsKey($ip)) { $fails[$ip] = New-FailBucket $e.TimeCreated }
-      $fails[$ip].N++
-      if ($fu -and $fails[$ip].Users.Count -lt 10) { $fails[$ip].Users[$fu] = 1 }
-      if ($ip -eq 'ambiguous source' -and $fails[$ip].Samples.Count -lt 2) { [void]$fails[$ip].Samples.Add((Q $m 160)) }
+      $ip = ToV4 $addr
+      if (-not $ip) { if (IsIpText $addr) { continue } else { throw "unparseable source address '$(Clip $addr 40)'" } }
+      Add-Fail $ip $fu $e.TimeCreated $null
     } catch { Skip-BadEvent 'SSH' $e $_ }
   }
 
@@ -261,15 +284,23 @@ try {
   }
   if ($null -ne $deferMin) { $newWm['crd'] = [Math]::Min([long]$newWm['crd'], $deferMin - 1) }   # re-read from the deferred event next run
 
-  # ---- failed-login summaries (max one per IP per 5 min; attempts suppressed by the cooldown are carried into the next one) ----
-  foreach ($ip in @($fails.Keys)) {
-    $f = $fails[$ip]; $ck = "fail:$ip"
-    $carried = if ($pend.ContainsKey($ck)) { [long]$pend[$ck] } else { [long]0 }
-    if ($cool.ContainsKey($ck) -and ($nowEpoch - $cool[$ck]) -lt 300) { $pend[$ck] = $carried + $f.N; continue }
-    $users = ($f.Users.Keys | Select-Object -First 3 | ForEach-Object { Q $_ }) -join ', '
-    $body = "$(Em 0x26A0) FAILED REMOTE LOGINS`nPC: $pc`nAttempts: $($f.N + $carried)`nUser(s): $users`nFrom IP: $ip`nTime: $(FmtT $f.Time)"
-    if ($f.Samples -and $f.Samples.Count -gt 0) { $body += "`nSample line(s): " + ($f.Samples -join ' | ') }
-    [void]$alerts.Add(@{ coolKey = $ck; pendKey = $ck; text = $body })
+  # ---- failed-login summary: top 5 sources, the rest rolled up. Built only from this window's events (see header). ----
+  if ($fails.Count -gt 0) {
+    $ranked = @($fails.GetEnumerator() | Sort-Object { $_.Value.N } -Descending)
+    foreach ($r in ($ranked | Select-Object -First 5)) {
+      $f = $r.Value
+      $users = ($f.Users | Select-Object -First 3 | ForEach-Object { Q $_ }) -join ', '
+      $body = "$(Em 0x26A0) FAILED REMOTE LOGINS`nPC: $pc`nAttempts: $($f.N)`nUser(s): $users`nFrom IP: $($r.Key)`nTime: $(FmtT $f.Time)"
+      if ($f.Samples.Count -gt 0) { $body += "`nSample line(s): " + ($f.Samples -join ' | ') }
+      [void]$alerts.Add(@{ text = $body })
+    }
+    if ($ranked.Count -gt 5) {
+      $restN = (@($ranked | Select-Object -Skip 5) | ForEach-Object { $_.Value.N } | Measure-Object -Sum).Sum
+      [void]$alerts.Add(@{ text = "$(Em 0x26A0) FAILED REMOTE LOGINS (more sources)`nPC: $pc`nAttempts: $restN from $($ranked.Count - 5) other sources`nTime: $(FmtT $nowUtc)" })
+    }
+    if ($events['secf'].Count -ge $failMaxEvents -or $events['sshf'].Count -ge $failMaxEvents) {
+      [void]$alerts.Add(@{ text = "$(Em 0x26A0) Very many failed logins on $pc - only the first $failMaxEvents events of this window were counted; the rest follow in the next summary.`nTime: $(FmtT $nowUtc)" })
+    }
   }
 
   # ---- events we could not read: say so instead of silently ignoring them ----
@@ -288,16 +319,15 @@ try {
     if (Send-Telegram $a.text) {
       $sent[$h] = 1; Add-Content $sentFile $h
       if ($a.coolKey) { $cool[$a.coolKey] = $nowEpoch }
-      if ($a.pendKey) { $pend.Remove($a.pendKey) }
     } else { $allOk = $false }
   }
   if ((Test-Path $sentFile) -and @(Get-Content $sentFile).Count -gt 800) { Get-Content $sentFile -Tail 400 | Set-Content $sentFile }
 
-  # ---- save state (watermarks only advance if every alert went out) ----
+  # ---- save state (watermarks and the failure window only advance if every alert went out) ----
   $final = if ($allOk) { $newWm } else { $wm }
+  if ($allOk -and $failDue -and $fails.Count -gt 0) { $lastFail = $nowEpoch }
   $coolOut = @{}; foreach ($k in $cool.Keys) { if (($nowEpoch - $cool[$k]) -lt 7200) { $coolOut[$k] = $cool[$k] } }
-  $pendOut = @{}; foreach ($k in ($pend.Keys | Select-Object -First 200)) { $pendOut[$k] = $pend[$k] }
-  $json = @{ wm = $final; cool = $coolOut; pend = $pendOut } | ConvertTo-Json -Depth 4
+  $json = @{ wm = $final; cool = $coolOut; lastFail = $lastFail } | ConvertTo-Json -Depth 4
   Set-Content -LiteralPath "$stateFile.tmp" -Value $json
   Move-Item -LiteralPath "$stateFile.tmp" -Destination $stateFile -Force
 } catch {
