@@ -161,19 +161,21 @@ try {
   $nowUtc = [DateTime]::UtcNow
 
   # ---- load state: one RecordId watermark per source, network-logon cooldowns, time of the last failed-login summary ----
-  $wm = @{}; $cool = @{}; $lastFail = [long]0
+  $wm = @{}; $cool = @{}; $lastFail = [long]0; $vanMarks = @{}
   if (Test-Path $stateFile) {
     try {
       $s = Get-Content $stateFile -Raw | ConvertFrom-Json
       foreach ($k in $src.Keys) { if ($null -ne $s.wm.$k) { $wm[$k] = [long]$s.wm.$k } }
       if ($s.cool) { foreach ($p in $s.cool.PSObject.Properties) { $cool[$p.Name] = [long]$p.Value } }
       if ($null -ne $s.lastFail) { $lastFail = [long]$s.lastFail }
+      if ($s.vanished) { foreach ($p in $s.vanished.PSObject.Properties) { $vanMarks[$p.Name] = 1 } }
     } catch { Log "state unreadable, starting from now: $($_.Exception.Message)" }
   }
   $wmOrig = $wm.Clone()   # what we fall back to if an alert cannot be delivered (so a gap alert is raised again, not lost)
   $gaps = New-Object Collections.ArrayList
   $unreadable = New-Object Collections.ArrayList
   $vanished = New-Object Collections.ArrayList
+  $vanNow = @{}; $vanClear = New-Object Collections.ArrayList
   $newest = @{}; $skip = @{}
   foreach ($k in $src.Keys) {
     $n = Get-NewestId $src[$k].Log
@@ -191,6 +193,7 @@ try {
         # still work if it comes back, and say so
         Log "event log $($src[$k].Log) has disappeared (saved position #$($wm[$k]) kept)"
         [void]$vanished.Add([pscustomobject]@{ Log = $src[$k].Log })
+        $vanNow[$k] = 1   # remembered on disk: when the log returns it must be treated as possibly recreated
       } else {
         # never seen (e.g. no SSH server installed): remember position 0 so its very first events are read once it appears
         $wm[$k] = [long]0; $wmOrig[$k] = [long]0
@@ -199,6 +202,17 @@ try {
     }
     $newest[$k] = $n
     if (-not $wm.ContainsKey($k)) { $wm[$k] = $n; $wmOrig[$k] = $n; continue }   # first run: never alert on history
+    if ($vanMarks.ContainsKey($k)) {
+      # this log had disappeared and is back. It may have been recreated with new numbering, so its record numbers can no
+      # longer be compared with our saved position (a recreated log can quickly pass it): never trust the old position.
+      $oldestNow = [long](Get-OldestId $src[$k].Log)
+      $lost = if ($oldestNow -gt 1) { "; records #1-#$($oldestNow - 1) were already overwritten" } else { '' }
+      Log "event log $($src[$k].Log) has returned after disappearing; reading it from its oldest record"
+      [void]$gaps.Add([pscustomobject]@{ Key = $k; Text = "$($src[$k].Log): the log had disappeared and has returned (possibly recreated); everything in it is being read now$lost" })
+      $wm[$k] = [Math]::Max([long]0, $oldestNow - 1)
+      [void]$vanClear.Add($k)
+      continue
+    }
     if ($wm[$k] -gt $n) {
       # our saved position is beyond the newest record: the log was cleared or its numbering restarted
       Log "event log $($src[$k].Log) was cleared or reset (saved position #$($wm[$k]) is beyond the newest record #$n)"
@@ -438,7 +452,10 @@ try {
   $final = if ($allOk) { $newWm } else { $wmOrig }
   if ($allOk -and $failDue -and $fails.Count -gt 0) { $lastFail = $nowEpoch }
   $coolOut = @{}; foreach ($k in $cool.Keys) { if (($nowEpoch - $cool[$k]) -lt 7200) { $coolOut[$k] = $cool[$k] } }
-  $json = @{ wm = $final; cool = $coolOut; lastFail = $lastFail } | ConvertTo-Json -Depth 4
+  $vanOut = @{}
+  foreach ($k in $vanMarks.Keys) { if (-not ($allOk -and $vanClear.Contains($k))) { $vanOut[$k] = 1 } }   # cleared only after delivery
+  foreach ($k in $vanNow.Keys) { $vanOut[$k] = 1 }
+  $json = @{ wm = $final; cool = $coolOut; lastFail = $lastFail; vanished = $vanOut } | ConvertTo-Json -Depth 4
   Set-Content -LiteralPath "$stateFile.tmp" -Value $json
   Move-Item -LiteralPath "$stateFile.tmp" -Destination $stateFile -Force
 } catch {
