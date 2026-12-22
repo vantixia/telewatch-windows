@@ -63,7 +63,11 @@ function Send-Telegram($text, [switch]$IsFallback) {
         Log "Telegram rejected an alert (HTTP 400: $(Clip $why 200)). Dropped text: $((Clip $text 400) -replace '\s+', ' ')"
         return (Send-Telegram "$(Em 0x26A0) An alert on $pc was rejected by Telegram (HTTP 400) and could not be delivered. See alert.log." -IsFallback)
       }
-      Log "send failed: $($_.Exception.Message)"; Start-Sleep -Seconds 2
+      $wait = 2
+      if ($code -eq 429) {   # rate limited: wait as long as Telegram asks (capped), instead of hammering it
+        $wait = 5; try { $wait = [Math]::Min(30, [Math]::Max(1, [int](([string]$_.ErrorDetails.Message | ConvertFrom-Json).parameters.retry_after))) } catch {}
+      }
+      Log "send failed: $($_.Exception.Message)"; Start-Sleep -Seconds $wait
     }
   }
   return $false
@@ -81,6 +85,13 @@ function Get-NewEvents($log, $sel, $after, [int]$max = 0) {
     if ($_.Exception.Message -notmatch 'No events were found|not found|does not exist') { Log "reading $log failed: $($_.Exception.Message)" }
     return @()
   }
+}
+function Get-OldestId($log) { try { return [long](Get-WinEvent -LogName $log -Oldest -MaxEvents 1 -ErrorAction Stop).RecordId } catch { return [long]0 } }
+function Test-LogGap([long]$wm, [long]$oldest, [long]$newest) {
+  # Records between our watermark and the oldest record still in the log were overwritten or cleared before we could read them
+  # (log flooded or wiped). Returns the missing range, or $null when nothing is missing.
+  if ($wm -gt 0 -and $oldest -gt ($wm + 1) -and $newest -gt $wm) { return [pscustomobject]@{ From = $wm + 1; To = $oldest - 1 } }
+  return $null
 }
 function Get-NewestId($log) { try { return [long](Get-WinEvent -LogName $log -MaxEvents 1 -ErrorAction Stop).RecordId } catch { return [long]0 } }
 
@@ -121,9 +132,17 @@ try {
       if ($null -ne $s.lastFail) { $lastFail = [long]$s.lastFail }
     } catch { Log "state unreadable, starting from now: $($_.Exception.Message)" }
   }
+  $wmOrig = $wm.Clone()   # what we fall back to if an alert cannot be delivered (so a gap alert is raised again, not lost)
+  $gaps = New-Object Collections.ArrayList
   foreach ($k in $src.Keys) {
     $newest = Get-NewestId $src[$k].Log
-    if (-not $wm.ContainsKey($k) -or $wm[$k] -gt $newest) { $wm[$k] = $newest }   # first run (or cleared log): never alert on history
+    if (-not $wm.ContainsKey($k) -or $wm[$k] -gt $newest) { $wm[$k] = $newest; $wmOrig[$k] = $newest; continue }   # first run (or cleared log): never alert on history
+    $gap = Test-LogGap $wm[$k] (Get-OldestId $src[$k].Log) $newest
+    if ($gap) {
+      Log "event log gap in $($src[$k].Log): records #$($gap.From)..#$($gap.To) were overwritten or cleared before they could be read"
+      [void]$gaps.Add("$($src[$k].Log) (records #$($gap.From)-#$($gap.To))")
+      $wm[$k] = $gap.To   # carry on from the oldest record that still exists
+    }
   }
   $failDue = ($nowEpoch - $lastFail) -ge $failWindowSeconds
 
@@ -287,6 +306,7 @@ try {
   # ---- failed-login summary: top 5 sources, the rest rolled up. Built only from this window's events (see header). ----
   if ($fails.Count -gt 0) {
     $ranked = @($fails.GetEnumerator() | Sort-Object { $_.Value.N } -Descending)
+    Log "failed-login breakdown: $(Clip (($ranked | ForEach-Object { '{0}={1} [{2}]' -f $_.Key, $_.Value.N, ((@($_.Value.Users) | Select-Object -First 5 | ForEach-Object { Clip $_ 30 }) -join '/') }) -join '; ') 3000)"
     foreach ($r in ($ranked | Select-Object -First 5)) {
       $f = $r.Value
       $users = ($f.Users | Select-Object -First 3 | ForEach-Object { Q $_ }) -join ', '
@@ -296,11 +316,18 @@ try {
     }
     if ($ranked.Count -gt 5) {
       $restN = (@($ranked | Select-Object -Skip 5) | ForEach-Object { $_.Value.N } | Measure-Object -Sum).Sum
-      [void]$alerts.Add(@{ text = "$(Em 0x26A0) FAILED REMOTE LOGINS (more sources)`nPC: $pc`nAttempts: $restN from $($ranked.Count - 5) other sources`nTime: $(FmtT $nowUtc)" })
+      $restList = (@($ranked | Select-Object -Skip 5) | Select-Object -First 25 | ForEach-Object { "$($_.Key) ($($_.Value.N))" }) -join ', '
+      if ($ranked.Count - 5 -gt 25) { $restList += ', ...' }
+      [void]$alerts.Add(@{ text = "$(Em 0x26A0) FAILED REMOTE LOGINS (more sources)`nPC: $pc`nAttempts: $restN from $($ranked.Count - 5) other sources`nSources (attempts): $restList`nTime: $(FmtT $nowUtc)" })
     }
     if ($events['secf'].Count -ge $failMaxEvents -or $events['sshf'].Count -ge $failMaxEvents) {
       [void]$alerts.Add(@{ text = "$(Em 0x26A0) Very many failed logins on $pc - only the first $failMaxEvents events of this window were counted; the rest follow in the next summary.`nTime: $(FmtT $nowUtc)" })
     }
+  }
+
+  # ---- event-log gaps: someone (or a flood) overwrote or cleared records before we read them ----
+  if ($gaps.Count -gt 0) {
+    [void]$alerts.Add(@{ text = "$(Em 0x26A0) EVENT LOG GAP on $pc - records were overwritten or cleared before they could be read (log flooded or wiped?). Some activity may not have been seen:`n$(($gaps | Select-Object -First 5) -join "`n")" })
   }
 
   # ---- events we could not read: say so instead of silently ignoring them ----
@@ -324,7 +351,7 @@ try {
   if ((Test-Path $sentFile) -and @(Get-Content $sentFile).Count -gt 800) { Get-Content $sentFile -Tail 400 | Set-Content $sentFile }
 
   # ---- save state (watermarks and the failure window only advance if every alert went out) ----
-  $final = if ($allOk) { $newWm } else { $wm }
+  $final = if ($allOk) { $newWm } else { $wmOrig }
   if ($allOk -and $failDue -and $fails.Count -gt 0) { $lastFail = $nowEpoch }
   $coolOut = @{}; foreach ($k in $cool.Keys) { if (($nowEpoch - $cool[$k]) -lt 7200) { $coolOut[$k] = $cool[$k] } }
   $json = @{ wm = $final; cool = $coolOut; lastFail = $lastFail } | ConvertTo-Json -Depth 4
