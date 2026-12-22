@@ -107,9 +107,17 @@ function Test-LogGap([long]$wm, [long]$oldest, [long]$newest) {
   return $null
 }
 function Get-NewestId($log) {
-  # 0 = the log exists but is empty; $null = absent or unreadable right now (callers must then leave that source untouched)
+  # 0 = the log exists but is empty; -1 = the log does not exist; $null = it exists but cannot be read right now
+  # (the reason is left in $script:lastReadError). Callers must never treat these three alike.
+  $script:lastReadError = ''
   try { return [long](Get-WinEvent -LogName $log -MaxEvents 1 -ErrorAction Stop).RecordId }
-  catch { if ($_.Exception.Message -match 'No events were found') { return [long]0 } else { return $null } }
+  catch {
+    $m = $_.Exception.Message
+    if ($m -match 'No events were found') { return [long]0 }
+    if ($m -match 'There is not an event log') { return [long]-1 }
+    $script:lastReadError = $m
+    return $null
+  }
 }
 function Read-Source($spec, [long]$wmK, [long]$newestK, [bool]$due) {
   # The watermark follows the LOG position, not just the last matching event: after a complete, successful read it moves to the
@@ -164,17 +172,29 @@ try {
   }
   $wmOrig = $wm.Clone()   # what we fall back to if an alert cannot be delivered (so a gap alert is raised again, not lost)
   $gaps = New-Object Collections.ArrayList
+  $unreadable = New-Object Collections.ArrayList
   $newest = @{}; $skip = @{}
   foreach ($k in $src.Keys) {
     $n = Get-NewestId $src[$k].Log
-    if ($null -eq $n) { $skip[$k] = $true; continue }   # log absent or unreadable right now: leave this source exactly as it is
+    if ($null -eq $n) {
+      # the log exists but cannot be read right now: leave this source exactly as it is, but say so instead of going quiet
+      $skip[$k] = $true
+      Log "cannot read $($src[$k].Log): $(Clip $script:lastReadError 200)"
+      [void]$unreadable.Add([pscustomobject]@{ Key = $k; Text = "$($src[$k].Log) ($(Clip $script:lastReadError 100))" })
+      continue
+    }
+    if ($n -lt 0) {
+      # the log does not exist (yet, e.g. no SSH server): remember position 0 so its very first events are read once it appears
+      $skip[$k] = $true; $wm[$k] = [long]0; $wmOrig[$k] = [long]0
+      continue
+    }
     $newest[$k] = $n
     if (-not $wm.ContainsKey($k)) { $wm[$k] = $n; $wmOrig[$k] = $n; continue }   # first run: never alert on history
     if ($wm[$k] -gt $n) {
       # our saved position is beyond the newest record: the log was cleared or its numbering restarted
       Log "event log $($src[$k].Log) was cleared or reset (saved position #$($wm[$k]) is beyond the newest record #$n)"
-      [void]$gaps.Add([pscustomobject]@{ Key = $k; Text = "$($src[$k].Log): the log was cleared or reset (our position #$($wm[$k]) is beyond its newest record #$n)" })
-      $wm[$k] = $n
+      [void]$gaps.Add([pscustomobject]@{ Key = $k; Text = "$($src[$k].Log): the log was cleared or reset (our position #$($wm[$k]) is beyond its newest record #$n); everything after the reset is being read now" })
+      $wm[$k] = [long]0   # whatever survives in the log was written after the reset, so none of it has been seen
       continue
     }
     $gap = Test-LogGap $wm[$k] (Get-OldestId $src[$k].Log) $n
@@ -364,10 +384,15 @@ try {
   }
 
   # ---- event-log gaps: someone (or a flood) overwrote or cleared records before we read them ----
-  foreach ($g in $gaps) {
-    $ck = "gap:$($g.Key)"
-    if ($cool.ContainsKey($ck) -and ($nowEpoch - $cool[$ck]) -lt 600) { continue }
-    [void]$alerts.Add(@{ coolKey = $ck; text = "$(Em 0x26A0) EVENT LOG GAP on $pc - $($g.Text).`nSome activity may not have been seen (log flooded or wiped?)." })
+  # Never suppressed: identical text is already de-duplicated by sent.log, and all gaps of a run go into ONE alert.
+  if ($gaps.Count -gt 0) {
+    [void]$alerts.Add(@{ text = "$(Em 0x26A0) EVENT LOG GAP on $pc - records were overwritten or cleared before they could be read (log flooded or wiped?). Some activity may not have been seen:`n$((@($gaps) | Select-Object -First 5 | ForEach-Object { $_.Text }) -join "`n")" })
+  }
+  # ---- a log that exists but cannot be read: alerts based on it are paused, so say so (at most once an hour per log) ----
+  foreach ($u in $unreadable) {
+    $ck = "unreadable:$($u.Key)"
+    if ($cool.ContainsKey($ck) -and ($nowEpoch - $cool[$ck]) -lt 3600) { continue }
+    [void]$alerts.Add(@{ coolKey = $ck; text = "$(Em 0x26A0) TeleWatch on $pc cannot read the $($u.Text) log - alerts based on it are paused until it can be read." })
   }
 
   # ---- events we could not read: say so instead of silently ignoring them ----
