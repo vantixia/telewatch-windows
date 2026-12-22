@@ -46,6 +46,14 @@ function ConvertTo-PlainText([securestring]$s) {
 }
 
 # ---------- 1. Bot token and chat ID ----------
+$cfgPath = Join-Path $dir 'config.json'
+if (-not $Token -and -not $ChatId) {
+  try {
+    $old = Get-Content -LiteralPath $cfgPath -Raw -ErrorAction Stop | ConvertFrom-Json
+    $Token = [string]$old.token; $ChatId = [string]$old.chat_id
+    Write-Host 'Re-using the bot token and chat saved by the previous install.'
+  } catch { $Token = $null; $ChatId = $null }
+}
 if (-not $Token) {
   if ($WhatIfPreference) { $Token = '0:dry-run' }
   else { $Token = ConvertTo-PlainText (Read-Host 'Bot token (from @BotFather)' -AsSecureString) }
@@ -157,7 +165,7 @@ function New-EventTrigger([string]$path, [string]$select) {
 function New-RepeatTrigger([string]$interval) {
   "<TimeTrigger><Repetition><Interval>$interval</Interval><StopAtDurationEnd>false</StopAtDurationEnd></Repetition><StartBoundary>$startBoundary</StartBoundary><Enabled>true</Enabled></TimeTrigger>"
 }
-function Register-AlertTask([string]$name, [string]$triggers, [string]$arguments, [string]$policy = 'Parallel', [string]$limit = 'PT10M') {
+function Register-AlertTask([string]$name, [string]$triggers, [string]$arguments, [string]$policy = 'Parallel', [string]$limit = 'PT10M', [int]$priority = 7) {
   $xml = @"
 <?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
@@ -169,6 +177,7 @@ function Register-AlertTask([string]$name, [string]$triggers, [string]$arguments
     <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
     <StartWhenAvailable>true</StartWhenAvailable>
     <ExecutionTimeLimit>$limit</ExecutionTimeLimit>
+    <Priority>$priority</Priority>
     <Hidden>true</Hidden>
   </Settings>
   <Actions Context="Author"><Exec>
@@ -185,10 +194,10 @@ function Register-AlertTask([string]$name, [string]$triggers, [string]$arguments
 }
 
 Write-Host 'Registering tasks...'
-Register-AlertTask 'TelegramAlert-Boot'     '<BootTrigger><Enabled>true</Enabled></BootTrigger>' 'notify.ps1 -Event boot'
-Register-AlertTask 'TelegramAlert-Shutdown' (New-EventTrigger 'System' "*[System[Provider[@Name='User32'] and EventID=1074]]") 'notify.ps1 -Event shutdown'
-Register-AlertTask 'TelegramAlert-Lock'     '<SessionStateChangeTrigger><Enabled>true</Enabled><StateChange>SessionLock</StateChange></SessionStateChangeTrigger>' 'notify.ps1 -Event lock'
-Register-AlertTask 'TelegramAlert-Unlock'   '<SessionStateChangeTrigger><Enabled>true</Enabled><StateChange>SessionUnlock</StateChange></SessionStateChangeTrigger>' 'notify.ps1 -Event unlock'
+Register-AlertTask 'TelegramAlert-Boot'     '<BootTrigger><Enabled>true</Enabled></BootTrigger>' 'notify.ps1 -Event boot' 'Parallel' 'PT10M' 4
+Register-AlertTask 'TelegramAlert-Shutdown' (New-EventTrigger 'System' "*[System[Provider[@Name='User32'] and EventID=1074]]") 'notify.ps1 -Event shutdown' 'Parallel' 'PT10M' 4
+Register-AlertTask 'TelegramAlert-Lock'     '<SessionStateChangeTrigger><Enabled>true</Enabled><StateChange>SessionLock</StateChange></SessionStateChangeTrigger>' 'notify.ps1 -Event lock' 'Parallel' 'PT10M' 4
+Register-AlertTask 'TelegramAlert-Unlock'   '<SessionStateChangeTrigger><Enabled>true</Enabled><StateChange>SessionUnlock</StateChange></SessionStateChangeTrigger>' 'notify.ps1 -Event unlock' 'Parallel' 'PT10M' 4
 
 if (-not $NoNetMonitor) {
   Register-AlertTask 'TelegramAlert-NetMonitor' ((New-RepeatTrigger 'PT1M') + '<BootTrigger><Enabled>true</Enabled></BootTrigger>') 'netmon.ps1' 'IgnoreNew' 'PT3M'

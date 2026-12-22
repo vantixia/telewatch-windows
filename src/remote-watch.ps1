@@ -1,146 +1,212 @@
 ﻿param([switch]$Test)
-$dir = 'C:\ProgramData\TelegramPowerAlert'
+# TeleWatch remote-login watcher.
+# Design notes (these exist because an earlier version re-sent the same alerts hundreds of times):
+#  - Progress is tracked per event log as a RecordId watermark, not as timestamps or a "seen" list.
+#  - Every alert text is also hashed into sent.log, so even if bookkeeping ever fails the same alert is never sent twice.
+#  - Runs are serialised with an exclusive file lock; a run that cannot get the lock exits instead of running unprotected.
+#  - State is written atomically, and every failure is logged to alert.log.
+# TELEWATCH_DIR / TELEWATCH_DRYRUN are test hooks only; they are not set on a normal install.
+$ErrorActionPreference = 'Stop'
+$dir = if ($env:TELEWATCH_DIR) { $env:TELEWATCH_DIR } else { 'C:\ProgramData\TelegramPowerAlert' }
 $stateFile = "$dir\remote.json"
+$sentFile  = "$dir\sent.log"
+$logFile   = "$dir\alert.log"
 $inv = [Globalization.CultureInfo]::InvariantCulture
 $ist = [TimeZoneInfo]::FindSystemTimeZoneById('India Standard Time')
 $pc  = $env:COMPUTERNAME
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-function FmtT($utc) { [TimeZoneInfo]::ConvertTimeFromUtc($utc.ToUniversalTime(), $ist).ToString('dd MMM yyyy, hh:mm:ss tt', $inv) + ' IST' }
-function Em($cp) { [char]::ConvertFromUtf32($cp) }
-$cfg = Get-Content "$dir\config.json" -Raw | ConvertFrom-Json
-function Send($text) {
-  for ($i = 0; $i -lt 3; $i++) {
-    try { Invoke-RestMethod -Method Post -TimeoutSec 8 -Uri "https://api.telegram.org/bot$($cfg.token)/sendMessage" -Body @{ chat_id = $cfg.chat_id; text = $text } | Out-Null; return $true }
-    catch { "$((Get-Date).ToString('s')) remote-watch send failed: $($_.Exception.Message)" | Add-Content "$dir\alert.log"; Start-Sleep 2 }
-  }
-  return $false
-}
-if ($Test) { if (Send "$(Em 0x1F6A8) TEST: remote-login alerts are active on $pc`n$(FmtT ([DateTime]::UtcNow))") { exit 0 } else { exit 1 } }
 
-$mutex = New-Object Threading.Mutex($false, 'Global\TelegramRemoteWatch')
-[void]$mutex.WaitOne(60000)
-try {
-  Start-Sleep -Seconds 4   # let related events (NLA + RDP session) all land so they can be merged
-  $start = [DateTime]::UtcNow
-  $last = $start; $seen = @{}; $cool = @{}
-  if (Test-Path $stateFile) {
-    try {
-      $s = Get-Content $stateFile -Raw | ConvertFrom-Json
-      if ($s.last) { $last = [DateTime]::Parse($s.last, $inv, 'RoundtripKind') }
-      foreach ($k in @($s.seen)) { if ($k) { $seen[$k] = 1 } }
-      if ($s.cool) { foreach ($p in $s.cool.PSObject.Properties) { $cool[$p.Name] = [DateTime]::Parse($p.Value, $inv, 'RoundtripKind') } }
-    } catch {}
-  }
-  $since = $last.AddSeconds(-5)
-  function ToV4($ip) {
+function Log($m) { try { "$((Get-Date).ToString('s')) remote-watch: $m" | Add-Content $logFile } catch {} }
+function FmtT($t) { [TimeZoneInfo]::ConvertTimeFromUtc($t.ToUniversalTime(), $ist).ToString('dd MMM yyyy, hh:mm:ss tt', $inv) + ' IST' }
+function Em($cp) { [char]::ConvertFromUtf32($cp) }
+function Get-Hash($s) { $sha = [Security.Cryptography.SHA1]::Create(); (([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($s)))) -replace '-', '') }
+
+function ToV4($ip) {
   # strict: dotted-quad (optionally IPv4-mapped) that .NET also accepts as a valid IPv4 address
   if ([string]$ip -notmatch '^(?:::ffff:)?(\d{1,3}(?:\.\d{1,3}){3})$') { return $null }
   $a = $null
   if ([Net.IPAddress]::TryParse($Matches[1], [ref]$a) -and $a.AddressFamily -eq [Net.Sockets.AddressFamily]::InterNetwork) { return $a.ToString() }
   return $null
 }
-  function IsLocalIp($ip) { $v = ToV4 $ip; return (-not $v) -or $v.StartsWith('127.') -or $v -eq '0.0.0.0' }
-  $alerts = New-Object Collections.ArrayList     # @{key; text; coolKey}
-  $fails = @{}                                    # ip -> @{users; count; keys}
+function IsLocalIp($ip) { $v = ToV4 $ip; return (-not $v) -or $v.StartsWith('127.') -or $v -eq '0.0.0.0' }
+
+$cfg = Get-Content "$dir\config.json" -Raw | ConvertFrom-Json
+function Send-Telegram($text) {
+  if ($env:TELEWATCH_DRYRUN) { Add-Content "$dir\dryrun.txt" "---`n$text"; return $true }
+  for ($i = 0; $i -lt 3; $i++) {
+    try {
+      Invoke-RestMethod -Method Post -TimeoutSec 8 -Uri "https://api.telegram.org/bot$($cfg.token)/sendMessage" -Body @{ chat_id = $cfg.chat_id; text = $text } | Out-Null
+      return $true
+    } catch { Log "send failed: $($_.Exception.Message)"; Start-Sleep -Seconds 2 }
+  }
+  return $false
+}
+if ($Test) {
+  if (Send-Telegram "$(Em 0x1F6A8) TEST: remote-login alerts are active on $pc`n$(FmtT ([DateTime]::UtcNow))") { exit 0 } else { exit 1 }
+}
+
+function Get-NewEvents($log, $sel, $after) {
+  try { return @(Get-WinEvent -LogName $log -FilterXPath "*[System[${sel}EventRecordID>$after]]" -ErrorAction Stop | Sort-Object RecordId) }
+  catch {
+    if ($_.Exception.Message -notmatch 'No events were found|not found|does not exist') { Log "reading $log failed: $($_.Exception.Message)" }
+    return @()
+  }
+}
+function Get-NewestId($log) { try { return [long](Get-WinEvent -LogName $log -MaxEvents 1 -ErrorAction Stop).RecordId } catch { return [long]0 } }
+
+$src = [ordered]@{
+  ts  = @{ Log = 'Microsoft-Windows-TerminalServices-LocalSessionManager/Operational'; Sel = '(EventID=21 or EventID=25) and ' }
+  sec = @{ Log = 'Security'; Sel = '(EventID=4624 or EventID=4625) and ' }
+  ssh = @{ Log = 'OpenSSH/Operational'; Sel = '' }
+  crd = @{ Log = 'Application'; Sel = "Provider[@Name='chromoting'] and " }
+}
+
+Start-Sleep -Seconds 4   # let related events (e.g. RDP's NLA step and the session event) all land first
+# Exclusive lock on a file inside the locked-down data folder (a named mutex could be grabbed by any local user to silence us).
+function Get-RunLock([string]$path, [int]$seconds) {
+  $deadline = (Get-Date).AddSeconds($seconds)
+  while ($true) {
+    try { return [IO.File]::Open($path, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None) }
+    catch [IO.IOException] { if ((Get-Date) -gt $deadline) { return $null }; Start-Sleep -Milliseconds 500 }
+  }
+}
+$runLock = $null
+try {
+  $runLock = Get-RunLock "$dir\remote.lock" 120
+  if (-not $runLock) { Log 'another run held the lock for over 2 minutes; skipping this run'; exit 0 }
+
+  $nowEpoch = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+  $nowUtc = [DateTime]::UtcNow
+
+  # ---- load state: one RecordId watermark per log + cooldowns (epoch seconds) ----
+  $wm = @{}; $cool = @{}
+  if (Test-Path $stateFile) {
+    try {
+      $s = Get-Content $stateFile -Raw | ConvertFrom-Json
+      foreach ($k in $src.Keys) { if ($null -ne $s.wm.$k) { $wm[$k] = [long]$s.wm.$k } }
+      if ($s.cool) { foreach ($p in $s.cool.PSObject.Properties) { $cool[$p.Name] = [long]$p.Value } }
+    } catch { Log "state unreadable, starting from now: $($_.Exception.Message)" }
+  }
+  foreach ($k in $src.Keys) {
+    $newest = Get-NewestId $src[$k].Log
+    if (-not $wm.ContainsKey($k) -or $wm[$k] -gt $newest) { $wm[$k] = $newest }   # first run (or cleared log): never alert on history
+  }
+
+  $events = @{}; $newWm = @{}
+  foreach ($k in $src.Keys) {
+    $events[$k] = @(Get-NewEvents $src[$k].Log $src[$k].Sel $wm[$k])
+    $newWm[$k] = $wm[$k]
+    if ($events[$k].Count -gt 0) { $newWm[$k] = [long]($events[$k] | Select-Object -Last 1).RecordId }
+  }
+
+  $alerts = New-Object Collections.ArrayList
+  $fails = @{}
   $rdpIps = @{}
 
-  # --- RDP sessions (logon / reconnect) ---
-  try {
-    Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-TerminalServices-LocalSessionManager/Operational'; Id=21,25; StartTime=$since} -ErrorAction Stop | Sort-Object TimeCreated | ForEach-Object {
-      $key = "ts:$($_.RecordId)"; if ($seen.ContainsKey($key)) { return }
-      $x = ([xml]$_.ToXml()).Event.UserData.EventXML
-      $ip = ToV4 ([string]$x.Address)
-      if (IsLocalIp $ip) { $seen[$key] = 1; return }
-      $rdpIps[$ip] = 1
-      $what = if ($_.Id -eq 25) { 'reconnected' } else { 'logged in' }
-      [void]$alerts.Add(@{ key = $key; text = "$(Em 0x1F6A8) REMOTE DESKTOP (RDP) - $what`nPC: $pc`nUser: $($x.User)`nFrom IP: $ip`nTime: $(FmtT $_.TimeCreated)" })
-    }
-  } catch {}
-
-  # --- Security log: network / RDP logons and failures ---
-  try {
-    Get-WinEvent -FilterHashtable @{LogName='Security'; Id=4624,4625; StartTime=$since} -ErrorAction Stop | Sort-Object TimeCreated | ForEach-Object {
-      $key = "sec:$($_.RecordId)"; if ($seen.ContainsKey($key)) { return }
-      $d = @{}; ([xml]$_.ToXml()).Event.EventData.Data | ForEach-Object { $d[$_.Name] = [string]$_.'#text' }
-      $ip = ToV4 $d['IpAddress']; $lt = $d['LogonType']; $user = $d['TargetUserName']
-      if ((IsLocalIp $ip) -or ($lt -notin '3','10')) { $seen[$key] = 1; return }
-      if ($_.Id -eq 4625) {
-        if (-not $fails.ContainsKey($ip)) { $fails[$ip] = @{ users = @{}; count = 0; keys = @(); time = $_.TimeCreated } }
-        $fails[$ip].count++; $fails[$ip].users[$user] = 1; $fails[$ip].keys += $key
-        return
-      }
-      if ($user -match '\$$' -or $user -in 'ANONYMOUS LOGON','-' -or -not $user) { $seen[$key] = 1; return }
-      if ($lt -eq '10') {
-        if ($rdpIps.ContainsKey($ip)) { $seen[$key] = 1; return }   # already reported via the RDP session log
-        $rdpIps[$ip] = 1
-        [void]$alerts.Add(@{ key = $key; text = "$(Em 0x1F6A8) REMOTE DESKTOP (RDP) logon`nPC: $pc`nUser: $user`nFrom IP: $ip`nTime: $(FmtT $_.TimeCreated)" })
-      } else {
-        if ($rdpIps.ContainsKey($ip)) { $seen[$key] = 1; return }   # RDP's pre-auth (NLA) step, not a separate event
-        $ck = "net:$user|$ip"
-        if ($cool.ContainsKey($ck) -and ($start - $cool[$ck]).TotalMinutes -lt 10) { $seen[$key] = 1; return }
-        [void]$alerts.Add(@{ key = $key; coolKey = $ck; text = "$(Em 0x1F310) NETWORK LOGON from another device`nPC: $pc`nUser: $user`nFrom IP: $ip`nTime: $(FmtT $_.TimeCreated)" })
-      }
-    }
-  } catch {}
-
-  # --- OpenSSH server (only if installed) ---
-  try {
-    Get-WinEvent -FilterHashtable @{LogName='OpenSSH/Operational'; StartTime=$since} -ErrorAction Stop | Sort-Object TimeCreated | ForEach-Object {
-      $key = "ssh:$($_.RecordId)"; if ($seen.ContainsKey($key)) { return }
-      $m = $_.Message
-      if ($m -match 'Accepted (\S+) for (\S+) from (\S+) port') {
-        $v4 = ToV4 $Matches[3]; if (-not $v4) { $seen[$key] = 1; return }
-        [void]$alerts.Add(@{ key = $key; text = "$(Em 0x1F511) SSH LOGIN ACCEPTED ($($Matches[1]))`nPC: $pc`nUser: $($Matches[2])`nFrom IP: $v4`nTime: $(FmtT $_.TimeCreated)" })
-      } elseif ($m -match 'Failed (\S+) for (invalid user )?(\S+) from (\S+) port') {
-        $ip = ToV4 $Matches[4]; if (-not $ip) { $seen[$key] = 1; return }
-        if (-not $fails.ContainsKey($ip)) { $fails[$ip] = @{ users = @{}; count = 0; keys = @(); time = $_.TimeCreated } }
-        $fails[$ip].count++; $fails[$ip].users[$Matches[3]] = 1; $fails[$ip].keys += $key
-      } else { $seen[$key] = 1 }
-    }
-  } catch {}
-
-  # --- Chrome Remote Desktop (host writes connect/disconnect events to the Application log) ---
-  $deferred = $false
-  try {
-    $crd = @(Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='chromoting'; StartTime=$since} -ErrorAction Stop | Sort-Object TimeCreated)
-    $ipByClient = @{}
-    foreach ($ev in $crd) {
-      if ($ev.Message -match "Channel IP for client: (\S+) ip='([^']*)'") {
-        $cid = $Matches[1]; $raw = $Matches[2] -replace ':\d+$',''
-        $v4 = ToV4 $raw
-        if ($v4 -and -not $ipByClient.ContainsKey($cid)) { $ipByClient[$cid] = $v4 }
-      }
-    }
-    foreach ($ev in $crd) {
-      $key = "crd:$($ev.RecordId)"; if ($seen.ContainsKey($key)) { continue }
-      if ($ev.Message -match 'Client connected: (\S+)') {
-        $cid = $Matches[1].TrimEnd('.'); $acct = ($cid -split '/')[0]
-        $age = ($start - $ev.TimeCreated.ToUniversalTime()).TotalSeconds
-        if (-not $ipByClient.ContainsKey($cid) -and $age -lt 20) { $deferred = $true; continue }   # IP event usually follows a few seconds later
-        $ipText = if ($ipByClient.ContainsKey($cid)) { $ipByClient[$cid] } else { 'hidden (relayed via Google)' }
-        [void]$alerts.Add(@{ key = $key; text = "$(Em 0x1F6A8) CHROME REMOTE DESKTOP - connected`nPC: $pc`nAccount: $acct`nFrom IP: $ipText`nTime: $(FmtT $ev.TimeCreated)" })
-      } elseif ($ev.Message -match 'Client disconnected: (\S+)') {
-        $acct = ($Matches[1] -split '/')[0]
-        [void]$alerts.Add(@{ key = $key; text = "$(Em 0x1F4F4) CHROME REMOTE DESKTOP - disconnected`nPC: $pc`nAccount: $acct`nTime: $(FmtT $ev.TimeCreated)" })
-      } else { $seen[$key] = 1 }
-    }
-  } catch {}
-  # --- failed-login summaries (max one per IP per 5 min) ---
-  foreach ($ip in $fails.Keys) {
-    $f = $fails[$ip]; $ck = "fail:$ip"
-    if ($cool.ContainsKey($ck) -and ($start - $cool[$ck]).TotalMinutes -lt 5) { foreach ($k in $f.keys) { $seen[$k] = 1 }; continue }
-    $users = ($f.users.Keys | Select-Object -First 3) -join ', '
-    [void]$alerts.Add(@{ key = $f.keys[0]; extraKeys = $f.keys; coolKey = $ck; text = "$(Em 0x26A0) FAILED REMOTE LOGINS`nPC: $pc`nAttempts: $($f.count)`nUser(s): $users`nFrom IP: $ip`nTime: $(FmtT $f.time)" })
+  # ---- RDP sessions (logon / reconnect) ----
+  foreach ($e in $events['ts']) {
+    $x = ([xml]$e.ToXml()).Event.UserData.EventXML
+    $ip = ToV4 ([string]$x.Address)
+    if (IsLocalIp $ip) { continue }
+    $rdpIps[$ip] = 1
+    $what = if ($e.Id -eq 25) { 'reconnected' } else { 'logged in' }
+    [void]$alerts.Add(@{ text = "$(Em 0x1F6A8) REMOTE DESKTOP (RDP) - $what`nPC: $pc`nUser: $($x.User)`nFrom IP: $ip`nTime: $(FmtT $e.TimeCreated)" })
   }
 
+  # ---- Security log: network / RDP logons and failures ----
+  foreach ($e in $events['sec']) {
+    $d = @{}
+    ([xml]$e.ToXml()).Event.EventData.Data | ForEach-Object { $d[$_.Name] = [string]$_.'#text' }
+    $ip = ToV4 $d['IpAddress']; $lt = $d['LogonType']; $user = $d['TargetUserName']
+    if ((IsLocalIp $ip) -or ($lt -notin '3', '10')) { continue }
+    if ($e.Id -eq 4625) {
+      if (-not $fails.ContainsKey($ip)) { $fails[$ip] = [pscustomobject]@{ Users = @{}; N = 0; Time = $e.TimeCreated } }
+      $fails[$ip].N++; $fails[$ip].Users[$user] = 1
+      continue
+    }
+    if ($user -match '\$$' -or $user -in 'ANONYMOUS LOGON', '-' -or -not $user) { continue }
+    if ($lt -eq '10') {
+      if ($rdpIps.ContainsKey($ip)) { continue }     # already reported via the RDP session log
+      $rdpIps[$ip] = 1
+      [void]$alerts.Add(@{ text = "$(Em 0x1F6A8) REMOTE DESKTOP (RDP) logon`nPC: $pc`nUser: $user`nFrom IP: $ip`nTime: $(FmtT $e.TimeCreated)" })
+    } else {
+      if ($rdpIps.ContainsKey($ip)) { continue }     # RDP's pre-auth (NLA) step, not a separate event
+      $ck = "net:$user|$ip"
+      if ($cool.ContainsKey($ck) -and ($nowEpoch - $cool[$ck]) -lt 600) { continue }
+      $cool[$ck] = $nowEpoch
+      [void]$alerts.Add(@{ text = "$(Em 0x1F310) NETWORK LOGON from another device`nPC: $pc`nUser: $user`nFrom IP: $ip`nTime: $(FmtT $e.TimeCreated)" })
+    }
+  }
+
+  # ---- OpenSSH server (only if installed) ----
+  foreach ($e in $events['ssh']) {
+    $m = $e.Message
+    if ($m -match 'Accepted (\S+) for (\S+) from (\S+) port') {
+      $v4 = ToV4 $Matches[3]; if (-not $v4) { continue }
+      [void]$alerts.Add(@{ text = "$(Em 0x1F511) SSH LOGIN ACCEPTED ($($Matches[1]))`nPC: $pc`nUser: $($Matches[2])`nFrom IP: $v4`nTime: $(FmtT $e.TimeCreated)" })
+    } elseif ($m -match 'Failed (\S+) for (invalid user )?(\S+) from (\S+) port') {
+      $fu = $Matches[3]; $ip = ToV4 $Matches[4]; if (-not $ip) { continue }
+      if (-not $fails.ContainsKey($ip)) { $fails[$ip] = [pscustomobject]@{ Users = @{}; N = 0; Time = $e.TimeCreated } }
+      $fails[$ip].N++; $fails[$ip].Users[$fu] = 1
+    }
+  }
+
+  # ---- Chrome Remote Desktop (the host writes connect/disconnect events to the Application log) ----
+  $crd = @($events['crd'])
+  $ipByClient = @{}
+  foreach ($e in $crd) {
+    if ($e.Message -match "Channel IP for client: (\S+) ip='([^']*)'") {
+      $cid = $Matches[1]; $v4 = ToV4 ($Matches[2] -replace ':\d+$', '')
+      if ($v4 -and -not $ipByClient.ContainsKey($cid)) { $ipByClient[$cid] = $v4 }
+    }
+  }
+  $deferMin = $null
+  foreach ($e in $crd) {
+    if ($e.Message -match 'Client connected: (\S+)') {
+      $cid = $Matches[1].TrimEnd('.'); $acct = ($cid -split '/')[0]
+      $age = ($nowUtc - $e.TimeCreated.ToUniversalTime()).TotalSeconds
+      if (-not $ipByClient.ContainsKey($cid) -and $age -lt 20) {   # the IP line normally follows within a few seconds
+        if ($null -eq $deferMin -or $e.RecordId -lt $deferMin) { $deferMin = [long]$e.RecordId }
+        continue
+      }
+      $ipText = if ($ipByClient.ContainsKey($cid)) { $ipByClient[$cid] } else { 'hidden (relayed via Google)' }
+      [void]$alerts.Add(@{ text = "$(Em 0x1F6A8) CHROME REMOTE DESKTOP - connected`nPC: $pc`nAccount: $acct`nFrom IP: $ipText`nTime: $(FmtT $e.TimeCreated)" })
+    } elseif ($e.Message -match 'Client disconnected: (\S+)') {
+      $acct = ($Matches[1] -split '/')[0]
+      [void]$alerts.Add(@{ text = "$(Em 0x1F4F4) CHROME REMOTE DESKTOP - disconnected`nPC: $pc`nAccount: $acct`nTime: $(FmtT $e.TimeCreated)" })
+    }
+  }
+  if ($null -ne $deferMin) { $newWm['crd'] = [Math]::Min([long]$newWm['crd'], $deferMin - 1) }   # re-read from the deferred event next run
+
+  # ---- failed-login summaries (max one per IP per 5 min) ----
+  foreach ($ip in @($fails.Keys)) {
+    $f = $fails[$ip]; $ck = "fail:$ip"
+    if ($cool.ContainsKey($ck) -and ($nowEpoch - $cool[$ck]) -lt 300) { continue }
+    $cool[$ck] = $nowEpoch
+    $users = ($f.Users.Keys | Select-Object -First 3) -join ', '
+    [void]$alerts.Add(@{ text = "$(Em 0x26A0) FAILED REMOTE LOGINS`nPC: $pc`nAttempts: $($f.N)`nUser(s): $users`nFrom IP: $ip`nTime: $(FmtT $f.Time)" })
+  }
+
+  # ---- send (identical text is never sent twice) ----
+  $sent = @{}
+  if (Test-Path $sentFile) { foreach ($l in Get-Content $sentFile -Tail 500) { if ($l) { $sent[$l] = 1 } } }
   $allOk = $true
   foreach ($a in $alerts) {
-    if (Send $a.text) {
-      $seen[$a.key] = 1; foreach ($k in @($a.extraKeys)) { if ($k) { $seen[$k] = 1 } }
-      if ($a.coolKey) { $cool[$a.coolKey] = $start }
-    } else { $allOk = $false }
+    $h = Get-Hash $a.text
+    if ($sent.ContainsKey($h)) { continue }
+    if (Send-Telegram $a.text) { $sent[$h] = 1; Add-Content $sentFile $h } else { $allOk = $false }
   }
-  if ($allOk -and -not $deferred) { $last = $start }
-  $coolOut = @{}; foreach ($k in $cool.Keys) { if (($start - $cool[$k]).TotalHours -lt 2) { $coolOut[$k] = $cool[$k].ToString('o') } }
-  @{ last = $last.ToString('o'); seen = @($seen.Keys | Select-Object -Last 500); cool = $coolOut } | ConvertTo-Json | Set-Content $stateFile
-} finally { $mutex.ReleaseMutex() }
+  if ((Test-Path $sentFile) -and @(Get-Content $sentFile).Count -gt 800) { Get-Content $sentFile -Tail 400 | Set-Content $sentFile }
+
+  # ---- save state (watermarks only advance if every alert went out) ----
+  $final = if ($allOk) { $newWm } else { $wm }
+  $coolOut = @{}; foreach ($k in $cool.Keys) { if (($nowEpoch - $cool[$k]) -lt 7200) { $coolOut[$k] = $cool[$k] } }
+  $json = @{ wm = $final; cool = $coolOut } | ConvertTo-Json -Depth 4
+  Set-Content -LiteralPath "$stateFile.tmp" -Value $json
+  Move-Item -LiteralPath "$stateFile.tmp" -Destination $stateFile -Force
+} catch {
+  Log "error at line $($_.InvocationInfo.ScriptLineNumber): $($_.Exception.Message)"
+  exit 1
+} finally {
+  if ($runLock) { $runLock.Dispose() }
+}
