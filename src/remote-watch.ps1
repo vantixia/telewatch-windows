@@ -185,25 +185,40 @@ try {
   foreach ($e in $events['ssh']) {
     try {
       $m = $e.Message
-      if ($m -match ($sshPrefix + '(?:Accepted|Failed)\b')) {
-        # sshd appends exactly one "from <ip> port <n>"; a second one can only come from attacker-influenced text (username,
-        # certificate ID), so we refuse to guess which is real.
-        if ([regex]::Matches($m, '\sfrom\s\S+\sport\s\d+').Count -gt 1) { throw 'ambiguous sshd line (more than one "from <ip> port <n>")' }
+      $isAcc  = [bool]($m -match ($sshPrefix + 'Accepted\b'))
+      $isFail = (-not $isAcc) -and [bool]($m -match ($sshPrefix + 'Failed\b'))
+      if (-not ($isAcc -or $isFail)) { continue }
+      # sshd appends exactly one "from <ip> port <n>"; a second one can only come from attacker-influenced text (username,
+      # certificate ID), so we never guess which one is real.
+      $ambiguous = [regex]::Matches($m, '\sfrom\s\S+\sport\s\d+').Count -gt 1
+
+      if ($isAcc) {
+        # A successful login is never dropped, never merged into a shared alert and never subject to a cooldown:
+        # if it cannot be verified it gets its own alert showing the cleaned raw line.
+        if (-not $ambiguous -and $m -match ($sshPrefix + 'Accepted (\S+) for (.+)' + $sshTail)) {
+          $meth = $Matches[1]; $usr = $Matches[2]; $addr = $Matches[3]
+          $v4 = ToV4 $addr
+          if ($v4) {
+            [void]$alerts.Add(@{ text = "$(Em 0x1F511) SSH LOGIN ACCEPTED ($(Clip $meth 20))`nPC: $pc`nUser: $(Q $usr)`nFrom IP: $v4`nTime: $(FmtT $e.TimeCreated)" })
+            continue
+          }
+          if (IsIpText $addr) { continue }   # a real IPv6 source: ignored by design (IPv4-only alerts)
+        }
+        [void]$alerts.Add(@{ text = "$(Em 0x1F511) SSH LOGIN ACCEPTED (source could not be verified)`nPC: $pc`nRaw log line: $(Q $m)`nTime: $(FmtT $e.TimeCreated)" })
+        continue
       }
-      if ($m -match ($sshPrefix + 'Accepted (\S+) for (.+)' + $sshTail)) {
-        $meth = $Matches[1]; $usr = $Matches[2]; $addr = $Matches[3]
-        $v4 = ToV4 $addr
-        if (-not $v4) { if (IsIpText $addr) { continue } else { throw "unparseable source address '$(Clip $addr 40)'" } }   # real IPv6 = ignored by design
-        [void]$alerts.Add(@{ text = "$(Em 0x1F511) SSH LOGIN ACCEPTED ($(Clip $meth 20))`nPC: $pc`nUser: $(Q $usr)`nFrom IP: $v4`nTime: $(FmtT $e.TimeCreated)" })
-      } elseif ($m -match ($sshPrefix + 'Failed (\S+) for (?:invalid user )?(.+)' + $sshTail)) {
-        $fu = $Matches[2]; $addr = $Matches[3]
+
+      # Failed attempts are counted; ones whose source is ambiguous go into their own bucket instead of being dropped.
+      if ($ambiguous) { $addr = 'ambiguous source'; $fu = '' }
+      elseif ($m -match ($sshPrefix + 'Failed (\S+) for (?:invalid user )?(.+)' + $sshTail)) { $fu = $Matches[2]; $addr = $Matches[3] }
+      else { throw 'sshd Failed line did not match the expected format' }
+      if ($addr -eq 'ambiguous source') { $ip = $addr }
+      else {
         $ip = ToV4 $addr
         if (-not $ip) { if (IsIpText $addr) { continue } else { throw "unparseable source address '$(Clip $addr 40)'" } }
-        if (-not $fails.ContainsKey($ip)) { $fails[$ip] = [pscustomobject]@{ Users = @{}; N = 0; Time = $e.TimeCreated } }
-        $fails[$ip].N++; if ($fails[$ip].Users.Count -lt 10) { $fails[$ip].Users[$fu] = 1 }
-      } elseif ($m -match ($sshPrefix + '(?:Accepted|Failed)\b')) {
-        throw 'sshd Accepted/Failed line did not match the expected format'
       }
+      if (-not $fails.ContainsKey($ip)) { $fails[$ip] = [pscustomobject]@{ Users = @{}; N = 0; Time = $e.TimeCreated } }
+      $fails[$ip].N++; if ($fu -and $fails[$ip].Users.Count -lt 10) { $fails[$ip].Users[$fu] = 1 }
     } catch { Skip-BadEvent 'SSH' $e $_ }
   }
 
