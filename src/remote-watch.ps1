@@ -20,6 +20,8 @@ $ist = [TimeZoneInfo]::FindSystemTimeZoneById('India Standard Time')
 $pc  = $env:COMPUTERNAME
 $failWindowSeconds = 300
 $failMaxEvents = 5000
+$sendDeadline = (Get-Date).AddSeconds(150)   # total time budget for sending in one run (the task limit is 5 minutes)
+$stopSending = $false                    # set after a rate limit we cannot wait out; the rest is retried next run
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 function Log($m) { try { "$((Get-Date).ToString('s')) remote-watch: $m" | Add-Content $logFile } catch {} }
@@ -49,6 +51,7 @@ $cfg = Get-Content "$dir\config.json" -Raw | ConvertFrom-Json
 function Send-Telegram($text, [switch]$IsFallback) {
   if ($text.Length -gt 3500) { $text = $text.Substring(0, 3500) + '...' }   # Telegram's hard limit is 4096
   if ($env:TELEWATCH_DRYRUN) { Add-Content "$dir\dryrun.txt" "---`n$text"; return $true }
+  if ($script:stopSending -or (Get-Date) -gt $script:sendDeadline) { return $false }   # undelivered alerts keep their watermarks and are retried next run
   for ($i = 0; $i -lt 3; $i++) {
     try {
       Invoke-RestMethod -Method Post -TimeoutSec 8 -Uri "https://api.telegram.org/bot$($cfg.token)/sendMessage" -Body @{ chat_id = $cfg.chat_id; text = $text } | Out-Null
@@ -64,10 +67,16 @@ function Send-Telegram($text, [switch]$IsFallback) {
         return (Send-Telegram "$(Em 0x26A0) An alert on $pc was rejected by Telegram (HTTP 400) and could not be delivered. See alert.log." -IsFallback)
       }
       $wait = 2
-      if ($code -eq 429) {   # rate limited: wait as long as Telegram asks (capped), instead of hammering it
+      if ($code -eq 429) {   # rate limited: wait as long as Telegram asks, but only if that is short and fits the budget
         $wait = 5; try { $wait = [Math]::Min(30, [Math]::Max(1, [int](([string]$_.ErrorDetails.Message | ConvertFrom-Json).parameters.retry_after))) } catch {}
       }
-      Log "send failed: $($_.Exception.Message)"; Start-Sleep -Seconds $wait
+      Log "send failed: $($_.Exception.Message)"
+      if ($i -ge 2) { return $false }   # last attempt: do not sleep for nothing
+      if ($wait -gt 10 -or (Get-Date).AddSeconds($wait) -gt $script:sendDeadline) {
+        if ($code -eq 429) { $script:stopSending = $true }   # stop hammering; the remaining alerts are retried next run
+        return $false
+      }
+      Start-Sleep -Seconds $wait
     }
   }
   return $false
@@ -77,12 +86,16 @@ if ($Test) {
 }
 
 function Get-NewEvents($log, $sel, $after, [int]$max = 0) {
+  $script:lastReadOk = $true
   try {
     $q = @{ LogName = $log; FilterXPath = "*[System[${sel}EventRecordID>$after]]"; ErrorAction = 'Stop' }
     if ($max -gt 0) { $q['MaxEvents'] = $max; $q['Oldest'] = $true }   # oldest first, so a capped read still continues where it stopped
     return @(Get-WinEvent @q | Sort-Object RecordId)
   } catch {
-    if ($_.Exception.Message -notmatch 'No events were found|not found|does not exist') { Log "reading $log failed: $($_.Exception.Message)" }
+    if ($_.Exception.Message -notmatch 'No events were found|not found|does not exist|There is not an event log') {
+      Log "reading $log failed: $($_.Exception.Message)"
+      $script:lastReadOk = $false   # a real read error is NOT the same as "no new events"
+    }
     return @()
   }
 }
@@ -93,7 +106,24 @@ function Test-LogGap([long]$wm, [long]$oldest, [long]$newest) {
   if ($wm -gt 0 -and $oldest -gt ($wm + 1) -and $newest -gt $wm) { return [pscustomobject]@{ From = $wm + 1; To = $oldest - 1 } }
   return $null
 }
-function Get-NewestId($log) { try { return [long](Get-WinEvent -LogName $log -MaxEvents 1 -ErrorAction Stop).RecordId } catch { return [long]0 } }
+function Get-NewestId($log) {
+  # 0 = the log exists but is empty; $null = absent or unreadable right now (callers must then leave that source untouched)
+  try { return [long](Get-WinEvent -LogName $log -MaxEvents 1 -ErrorAction Stop).RecordId }
+  catch { if ($_.Exception.Message -match 'No events were found') { return [long]0 } else { return $null } }
+}
+function Read-Source($spec, [long]$wmK, [long]$newestK, [bool]$due) {
+  # The watermark follows the LOG position, not just the last matching event: after a complete, successful read it moves to the
+  # newest record that existed before the read (even if nothing matched). Otherwise a busy log rolling past a stale watermark
+  # would look like lost records.
+  $isFail = [bool]$spec.Fail
+  if ($isFail -and -not $due) { return [pscustomobject]@{ Events = @(); NewWm = $wmK } }   # inside the window: leave them in the log
+  $ev = @(Get-NewEvents $spec.Log $spec.Sel $wmK $(if ($isFail) { $failMaxEvents } else { 0 }))
+  $new = $wmK
+  if ($ev.Count -gt 0) { $new = [long]($ev | Select-Object -Last 1).RecordId }
+  $capped = $isFail -and $ev.Count -ge $failMaxEvents
+  if ($script:lastReadOk -and -not $capped) { $new = [Math]::Max($new, $newestK) }
+  return [pscustomobject]@{ Events = $ev; NewWm = $new }
+}
 
 # Fail = true: failed-login sources, read at most once per window and capped per read.
 $src = [ordered]@{
@@ -134,13 +164,23 @@ try {
   }
   $wmOrig = $wm.Clone()   # what we fall back to if an alert cannot be delivered (so a gap alert is raised again, not lost)
   $gaps = New-Object Collections.ArrayList
+  $newest = @{}; $skip = @{}
   foreach ($k in $src.Keys) {
-    $newest = Get-NewestId $src[$k].Log
-    if (-not $wm.ContainsKey($k) -or $wm[$k] -gt $newest) { $wm[$k] = $newest; $wmOrig[$k] = $newest; continue }   # first run (or cleared log): never alert on history
-    $gap = Test-LogGap $wm[$k] (Get-OldestId $src[$k].Log) $newest
+    $n = Get-NewestId $src[$k].Log
+    if ($null -eq $n) { $skip[$k] = $true; continue }   # log absent or unreadable right now: leave this source exactly as it is
+    $newest[$k] = $n
+    if (-not $wm.ContainsKey($k)) { $wm[$k] = $n; $wmOrig[$k] = $n; continue }   # first run: never alert on history
+    if ($wm[$k] -gt $n) {
+      # our saved position is beyond the newest record: the log was cleared or its numbering restarted
+      Log "event log $($src[$k].Log) was cleared or reset (saved position #$($wm[$k]) is beyond the newest record #$n)"
+      [void]$gaps.Add([pscustomobject]@{ Key = $k; Text = "$($src[$k].Log): the log was cleared or reset (our position #$($wm[$k]) is beyond its newest record #$n)" })
+      $wm[$k] = $n
+      continue
+    }
+    $gap = Test-LogGap $wm[$k] (Get-OldestId $src[$k].Log) $n
     if ($gap) {
       Log "event log gap in $($src[$k].Log): records #$($gap.From)..#$($gap.To) were overwritten or cleared before they could be read"
-      [void]$gaps.Add("$($src[$k].Log) (records #$($gap.From)-#$($gap.To))")
+      [void]$gaps.Add([pscustomobject]@{ Key = $k; Text = "$($src[$k].Log): records #$($gap.From)-#$($gap.To) were overwritten or cleared before they could be read" })
       $wm[$k] = $gap.To   # carry on from the oldest record that still exists
     }
   }
@@ -148,11 +188,9 @@ try {
 
   $events = @{}; $newWm = @{}
   foreach ($k in $src.Keys) {
-    $newWm[$k] = $wm[$k]
-    $isFail = [bool]$src[$k].Fail
-    if ($isFail -and -not $failDue) { $events[$k] = @(); continue }   # inside the window: leave them in the log, nothing is lost
-    $events[$k] = @(Get-NewEvents $src[$k].Log $src[$k].Sel $wm[$k] $(if ($isFail) { $failMaxEvents } else { 0 }))
-    if ($events[$k].Count -gt 0) { $newWm[$k] = [long]($events[$k] | Select-Object -Last 1).RecordId }
+    if ($skip.ContainsKey($k)) { $events[$k] = @(); if ($wm.ContainsKey($k)) { $newWm[$k] = $wm[$k] }; continue }
+    $r = Read-Source $src[$k] $wm[$k] $newest[$k] $failDue
+    $events[$k] = @($r.Events); $newWm[$k] = $r.NewWm
   }
 
   $alerts = New-Object Collections.ArrayList
@@ -326,8 +364,10 @@ try {
   }
 
   # ---- event-log gaps: someone (or a flood) overwrote or cleared records before we read them ----
-  if ($gaps.Count -gt 0) {
-    [void]$alerts.Add(@{ text = "$(Em 0x26A0) EVENT LOG GAP on $pc - records were overwritten or cleared before they could be read (log flooded or wiped?). Some activity may not have been seen:`n$(($gaps | Select-Object -First 5) -join "`n")" })
+  foreach ($g in $gaps) {
+    $ck = "gap:$($g.Key)"
+    if ($cool.ContainsKey($ck) -and ($nowEpoch - $cool[$ck]) -lt 600) { continue }
+    [void]$alerts.Add(@{ coolKey = $ck; text = "$(Em 0x26A0) EVENT LOG GAP on $pc - $($g.Text).`nSome activity may not have been seen (log flooded or wiped?)." })
   }
 
   # ---- events we could not read: say so instead of silently ignoring them ----
