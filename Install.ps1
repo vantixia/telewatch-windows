@@ -45,13 +45,33 @@ function ConvertTo-PlainText([securestring]$s) {
   try { [Runtime.InteropServices.Marshal]::PtrToStringBSTR($b) } finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($b) }
 }
 
+function Test-TrustedPath([string]$path) {
+  # True only if the file and its folder are not links, are owned by SYSTEM/Administrators, and nobody else can write to them.
+  $trusted = 'S-1-5-18', 'S-1-5-32-544'
+  $writeMask = [Security.AccessControl.FileSystemRights]'WriteData,AppendData,WriteAttributes,WriteExtendedAttributes,Delete,DeleteSubdirectoriesAndFiles,ChangePermissions,TakeOwnership'
+  foreach ($p in $path, (Split-Path -Parent $path)) {
+    $item = Get-Item -LiteralPath $p -Force -ErrorAction Stop
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { return $false }
+    $acl = Get-Acl -LiteralPath $p
+    if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $trusted) { return $false }
+    foreach ($r in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+      $who = $r.IdentityReference.Value
+      if ($r.AccessControlType -eq 'Allow' -and ($r.FileSystemRights -band $writeMask) -and $who -notin $trusted -and $who -ne 'S-1-3-0') { return $false }
+    }
+  }
+  return $true
+}
+
 # ---------- 1. Bot token and chat ID ----------
 $cfgPath = Join-Path $dir 'config.json'
 if (-not $Token -and -not $ChatId) {
   try {
-    $old = Get-Content -LiteralPath $cfgPath -Raw -ErrorAction Stop | ConvertFrom-Json
-    $Token = [string]$old.token; $ChatId = [string]$old.chat_id
-    Write-Host 'Re-using the bot token and chat saved by the previous install.'
+    # Only trust a saved config that nobody but SYSTEM/Administrators could have written; otherwise pair from scratch.
+    if (Test-TrustedPath $cfgPath) {
+      $old = Get-Content -LiteralPath $cfgPath -Raw -ErrorAction Stop | ConvertFrom-Json
+      $Token = [string]$old.token; $ChatId = [string]$old.chat_id
+      Write-Host 'Re-using the bot token and chat saved by the previous install.'
+    } else { Write-Host 'A saved config exists but is not trusted (wrong owner, links or loose permissions); ignoring it.' -ForegroundColor Yellow }
   } catch { $Token = $null; $ChatId = $null }
 }
 if (-not $Token) {
