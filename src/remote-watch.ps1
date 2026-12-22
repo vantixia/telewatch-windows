@@ -103,7 +103,7 @@ function Get-OldestId($log) { try { return [long](Get-WinEvent -LogName $log -Ol
 function Test-LogGap([long]$wm, [long]$oldest, [long]$newest) {
   # Records between our watermark and the oldest record still in the log were overwritten or cleared before we could read them
   # (log flooded or wiped). Returns the missing range, or $null when nothing is missing.
-  if ($wm -gt 0 -and $oldest -gt ($wm + 1) -and $newest -gt $wm) { return [pscustomobject]@{ From = $wm + 1; To = $oldest - 1 } }
+  if ($oldest -gt ($wm + 1) -and $newest -gt $wm) { return [pscustomobject]@{ From = $wm + 1; To = $oldest - 1 } }
   return $null
 }
 function Get-NewestId($log) {
@@ -161,7 +161,7 @@ try {
   $nowUtc = [DateTime]::UtcNow
 
   # ---- load state: one RecordId watermark per source, network-logon cooldowns, time of the last failed-login summary ----
-  $wm = @{}; $cool = @{}; $lastFail = [long]0; $vanMarks = @{}
+  $wm = @{}; $cool = @{}; $lastFail = [long]0; $vanMarks = @{}; $seenMarks = @{}
   if (Test-Path $stateFile) {
     try {
       $s = Get-Content $stateFile -Raw | ConvertFrom-Json
@@ -169,13 +169,14 @@ try {
       if ($s.cool) { foreach ($p in $s.cool.PSObject.Properties) { $cool[$p.Name] = [long]$p.Value } }
       if ($null -ne $s.lastFail) { $lastFail = [long]$s.lastFail }
       if ($s.vanished) { foreach ($p in $s.vanished.PSObject.Properties) { $vanMarks[$p.Name] = 1 } }
+      if ($s.seen) { foreach ($p in $s.seen.PSObject.Properties) { $seenMarks[$p.Name] = 1 } }
     } catch { Log "state unreadable, starting from now: $($_.Exception.Message)" }
   }
   $wmOrig = $wm.Clone()   # what we fall back to if an alert cannot be delivered (so a gap alert is raised again, not lost)
   $gaps = New-Object Collections.ArrayList
   $unreadable = New-Object Collections.ArrayList
   $vanished = New-Object Collections.ArrayList
-  $vanNow = @{}; $vanClear = New-Object Collections.ArrayList
+  $vanNow = @{}; $vanClear = New-Object Collections.ArrayList; $seenNow = @{}
   $newest = @{}; $skip = @{}
   foreach ($k in $src.Keys) {
     $n = Get-NewestId $src[$k].Log
@@ -188,9 +189,10 @@ try {
     }
     if ($n -lt 0) {
       $skip[$k] = $true
-      if ($wm.ContainsKey($k) -and $wm[$k] -gt 0) {
+      if ($seenMarks.ContainsKey($k) -or ($wm.ContainsKey($k) -and $wm[$k] -gt 0)) {
         # a log we WERE monitoring has disappeared (removed / disabled): keep the saved position so the reset and gap checks
         # still work if it comes back, and say so
+        if (-not $wm.ContainsKey($k)) { $wm[$k] = [long]0; $wmOrig[$k] = [long]0 }
         Log "event log $($src[$k].Log) has disappeared (saved position #$($wm[$k]) kept)"
         [void]$vanished.Add([pscustomobject]@{ Log = $src[$k].Log })
         $vanNow[$k] = 1   # remembered on disk: when the log returns it must be treated as possibly recreated
@@ -201,6 +203,7 @@ try {
       continue
     }
     $newest[$k] = $n
+    $seenNow[$k] = 1   # from now on a disappearance of this log is noteworthy, whatever its record numbers are
     if (-not $wm.ContainsKey($k)) { $wm[$k] = $n; $wmOrig[$k] = $n; continue }   # first run: never alert on history
     if ($vanMarks.ContainsKey($k)) {
       # this log had disappeared and is back. It may have been recreated with new numbering, so its record numbers can no
@@ -211,6 +214,7 @@ try {
       [void]$gaps.Add([pscustomobject]@{ Key = $k; Text = "$($src[$k].Log): the log had disappeared and has returned (possibly recreated); everything in it is being read now$lost" })
       $wm[$k] = [Math]::Max([long]0, $oldestNow - 1)
       [void]$vanClear.Add($k)
+      [void]$cool.Remove("vanished:$($src[$k].Log)")   # so the NEXT disappearance is alerted at once
       continue
     }
     if ($wm[$k] -gt $n) {
@@ -412,7 +416,7 @@ try {
   # ---- event-log gaps: someone (or a flood) overwrote or cleared records before we read them ----
   # Never suppressed: identical text is already de-duplicated by sent.log, and all gaps of a run go into ONE alert.
   if ($gaps.Count -gt 0) {
-    [void]$alerts.Add(@{ text = "$(Em 0x26A0) EVENT LOG GAP on $pc - records were overwritten or cleared before they could be read (log flooded or wiped?). Some activity may not have been seen:`n$((@($gaps) | Select-Object -First 5 | ForEach-Object { $_.Text }) -join "`n")" })
+    [void]$alerts.Add(@{ text = "$(Em 0x26A0) EVENT LOG GAP on $pc - records were overwritten or cleared before they could be read (log flooded or wiped?). Some activity may not have been seen:`n$((@($gaps) | Select-Object -First 5 | ForEach-Object { $_.Text }) -join "`n")`nTime: $(FmtT $nowUtc)" })
   }
   # ---- a log that exists but cannot be read: alerts based on it are paused, so say so (at most once an hour per LOG) ----
   # The time is part of the text on purpose: identical text would be swallowed by the sent.log de-duplication for good.
@@ -455,7 +459,8 @@ try {
   $vanOut = @{}
   foreach ($k in $vanMarks.Keys) { if (-not ($allOk -and $vanClear.Contains($k))) { $vanOut[$k] = 1 } }   # cleared only after delivery
   foreach ($k in $vanNow.Keys) { $vanOut[$k] = 1 }
-  $json = @{ wm = $final; cool = $coolOut; lastFail = $lastFail; vanished = $vanOut } | ConvertTo-Json -Depth 4
+  $seenOut = @{}; foreach ($k in $seenMarks.Keys) { $seenOut[$k] = 1 }; foreach ($k in $seenNow.Keys) { $seenOut[$k] = 1 }
+  $json = @{ wm = $final; cool = $coolOut; lastFail = $lastFail; vanished = $vanOut; seen = $seenOut } | ConvertTo-Json -Depth 4
   Set-Content -LiteralPath "$stateFile.tmp" -Value $json
   Move-Item -LiteralPath "$stateFile.tmp" -Destination $stateFile -Force
 } catch {

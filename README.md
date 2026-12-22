@@ -83,6 +83,15 @@ The installer also turns on Windows' *Logon* audit policy (success and failure) 
 - If you ever paste your token anywhere public, revoke it with `/revokentoken` in @BotFather and update `config.json`.
 - Never commit `config.json`. It's in `.gitignore`.
 
+## Threat model (what TeleWatch can and cannot do)
+
+TeleWatch is a **tripwire for a home or small-office PC**. It tells you about power, network and remote-access activity, including logins and failed logins from other machines, so you notice things you did not do.
+
+- It **does** report activity by remote and non-administrator users, and it is hardened against hostile text in event logs (usernames, SSH lines) and against alert flooding.
+- It **tries** to notice event-log tampering (overwritten, cleared or vanished logs) and says so when it does. That detection is best effort.
+- It **cannot** protect against someone with **administrator rights on the PC**. An administrator can stop the scheduled tasks, edit the scripts, read the bot token, clear or recreate event logs, or disable the bot. If you suspect that, treat the machine as compromised and rotate the bot token.
+- It is not a replacement for endpoint protection, a firewall, or proper log forwarding. For anything that matters, ship logs off the machine.
+
 ## Limitations (please read)
 
 - **No alert can be sent while the PC has no internet.** Outages are reported once the connection returns (🟠), with the exact start and end time.
