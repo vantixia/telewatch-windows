@@ -173,6 +173,7 @@ try {
   $wmOrig = $wm.Clone()   # what we fall back to if an alert cannot be delivered (so a gap alert is raised again, not lost)
   $gaps = New-Object Collections.ArrayList
   $unreadable = New-Object Collections.ArrayList
+  $vanished = New-Object Collections.ArrayList
   $newest = @{}; $skip = @{}
   foreach ($k in $src.Keys) {
     $n = Get-NewestId $src[$k].Log
@@ -180,12 +181,20 @@ try {
       # the log exists but cannot be read right now: leave this source exactly as it is, but say so instead of going quiet
       $skip[$k] = $true
       Log "cannot read $($src[$k].Log): $(Clip $script:lastReadError 200)"
-      [void]$unreadable.Add([pscustomobject]@{ Key = $k; Text = "$($src[$k].Log) ($(Clip $script:lastReadError 100))" })
+      [void]$unreadable.Add([pscustomobject]@{ Key = $k; Log = $src[$k].Log; Text = "$($src[$k].Log) ($(Clip $script:lastReadError 100))" })
       continue
     }
     if ($n -lt 0) {
-      # the log does not exist (yet, e.g. no SSH server): remember position 0 so its very first events are read once it appears
-      $skip[$k] = $true; $wm[$k] = [long]0; $wmOrig[$k] = [long]0
+      $skip[$k] = $true
+      if ($wm.ContainsKey($k) -and $wm[$k] -gt 0) {
+        # a log we WERE monitoring has disappeared (removed / disabled): keep the saved position so the reset and gap checks
+        # still work if it comes back, and say so
+        Log "event log $($src[$k].Log) has disappeared (saved position #$($wm[$k]) kept)"
+        [void]$vanished.Add([pscustomobject]@{ Log = $src[$k].Log })
+      } else {
+        # never seen (e.g. no SSH server installed): remember position 0 so its very first events are read once it appears
+        $wm[$k] = [long]0; $wmOrig[$k] = [long]0
+      }
       continue
     }
     $newest[$k] = $n
@@ -193,8 +202,11 @@ try {
     if ($wm[$k] -gt $n) {
       # our saved position is beyond the newest record: the log was cleared or its numbering restarted
       Log "event log $($src[$k].Log) was cleared or reset (saved position #$($wm[$k]) is beyond the newest record #$n)"
-      [void]$gaps.Add([pscustomobject]@{ Key = $k; Text = "$($src[$k].Log): the log was cleared or reset (our position #$($wm[$k]) is beyond its newest record #$n); everything after the reset is being read now" })
-      $wm[$k] = [long]0   # whatever survives in the log was written after the reset, so none of it has been seen
+      # whatever survives in the log was written after the reset, so none of it has been seen: read from the oldest surviving record
+      $oldestNow = [long](Get-OldestId $src[$k].Log)
+      $lost = if ($oldestNow -gt 1) { "; records #1-#$($oldestNow - 1) written after the reset were already overwritten" } else { '' }
+      [void]$gaps.Add([pscustomobject]@{ Key = $k; Text = "$($src[$k].Log): the log was cleared or reset (our position #$($wm[$k]) is beyond its newest record #$n); everything that survives after the reset is being read now$lost" })
+      $wm[$k] = [Math]::Max([long]0, $oldestNow - 1)
       continue
     }
     $gap = Test-LogGap $wm[$k] (Get-OldestId $src[$k].Log) $n
@@ -388,11 +400,18 @@ try {
   if ($gaps.Count -gt 0) {
     [void]$alerts.Add(@{ text = "$(Em 0x26A0) EVENT LOG GAP on $pc - records were overwritten or cleared before they could be read (log flooded or wiped?). Some activity may not have been seen:`n$((@($gaps) | Select-Object -First 5 | ForEach-Object { $_.Text }) -join "`n")" })
   }
-  # ---- a log that exists but cannot be read: alerts based on it are paused, so say so (at most once an hour per log) ----
-  foreach ($u in $unreadable) {
-    $ck = "unreadable:$($u.Key)"
+  # ---- a log that exists but cannot be read: alerts based on it are paused, so say so (at most once an hour per LOG) ----
+  # The time is part of the text on purpose: identical text would be swallowed by the sent.log de-duplication for good.
+  foreach ($u in @($unreadable | Sort-Object Log -Unique)) {
+    $ck = "unreadable:$($u.Log)"
     if ($cool.ContainsKey($ck) -and ($nowEpoch - $cool[$ck]) -lt 3600) { continue }
-    [void]$alerts.Add(@{ coolKey = $ck; text = "$(Em 0x26A0) TeleWatch on $pc cannot read the $($u.Text) log - alerts based on it are paused until it can be read." })
+    [void]$alerts.Add(@{ coolKey = $ck; text = "$(Em 0x26A0) TeleWatch on $pc cannot read the $($u.Text) log - alerts based on it are paused until it can be read.`nTime: $(FmtT $nowUtc)" })
+  }
+  # ---- a log we were monitoring has disappeared ----
+  foreach ($v in @($vanished | Sort-Object Log -Unique)) {
+    $ck = "vanished:$($v.Log)"
+    if ($cool.ContainsKey($ck) -and ($nowEpoch - $cool[$ck]) -lt 3600) { continue }
+    [void]$alerts.Add(@{ coolKey = $ck; text = "$(Em 0x26A0) The $($v.Log) event log that TeleWatch was monitoring on $pc has disappeared (removed or disabled?). Alerts based on it are paused; our saved position is kept so tampering is still detected if it returns.`nTime: $(FmtT $nowUtc)" })
   }
 
   # ---- events we could not read: say so instead of silently ignoring them ----
