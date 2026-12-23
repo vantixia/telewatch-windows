@@ -186,6 +186,10 @@ function New-RepeatTrigger([string]$interval) {
   "<TimeTrigger><Repetition><Interval>$interval</Interval><StopAtDurationEnd>false</StopAtDurationEnd></Repetition><StartBoundary>$startBoundary</StartBoundary><Enabled>true</Enabled></TimeTrigger>"
 }
 function Register-AlertTask([string]$name, [string]$triggers, [string]$arguments, [string]$policy = 'Parallel', [string]$limit = 'PT10M', [int]$priority = 7) {
+  # $arguments is "script.ps1" or "script.ps1 -Param value". Only the script path may be quoted, the parameters must stay outside
+  # the quotes (quoting all of it makes PowerShell look for a file literally called "notify.ps1 -Event boot").
+  $scriptName, $scriptParams = $arguments -split ' ', 2
+  $paramText = if ($scriptParams) { " $scriptParams" } else { '' }
   $xml = @"
 <?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
@@ -202,7 +206,7 @@ function Register-AlertTask([string]$name, [string]$triggers, [string]$arguments
   </Settings>
   <Actions Context="Author"><Exec>
     <Command>powershell.exe</Command>
-    <Arguments>-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "$dir\$arguments"</Arguments>
+    <Arguments>-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "$dir\$scriptName"$paramText</Arguments>
   </Exec></Actions>
 </Task>
 "@
